@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { useEffect, useState, useCallback, useMemo } from 'react';
 import {
   definePlugin,
   callable,
@@ -11,6 +11,9 @@ import {
   SliderField,
   DropdownItem,
   ButtonItem,
+  ConfirmModal,
+  TextField,
+  showModal,
   staticClasses,
 } from '@decky/ui';
 import { FaBolt } from 'react-icons/fa';
@@ -63,6 +66,12 @@ interface ActionResult {
   env?: EnvStatus;
 }
 
+interface InstalledGame {
+  appId: number;
+  name: string;
+  isShortcut: boolean;
+}
+
 const getConfig = callable<[], SkyFgConfig>('get_config');
 const saveConfig = callable<[Partial<SkyFgConfig>], SkyFgConfig>('save_config');
 const resetConfig = callable<[], SkyFgConfig>('reset_config');
@@ -70,6 +79,7 @@ const getLiveStatus = callable<[], LiveStatus>('get_live_status');
 const getEnvironment = callable<[], EnvStatus>('get_environment');
 const installLayer = callable<[], ActionResult>('install_layer');
 const uninstallLayer = callable<[], ActionResult>('uninstall_layer');
+const copyClipboardBackend = callable<[string], { ok: boolean; tool?: string }>('copy_to_clipboard');
 
 const STATE_LABELS: Record<string, string> = {
   generating: 'Активно',
@@ -78,14 +88,284 @@ const STATE_LABELS: Record<string, string> = {
   hdr_disabled: 'HDR отключён',
   passthrough: 'Без генерации',
   idle: 'Ожидание игры',
-  init_failed: 'Ошибка инициализации',
+  init_failed: 'Ошибка слоя',
 };
+
+const PRESET_MAP: Record<string, { label: string; patch: Partial<SkyFgConfig> }> = {
+  deck60: {
+    label: 'Steam Deck 60 FPS (2x)',
+    patch: {
+      enabled: true,
+      policy: 'fixed',
+      multiplier: 2,
+      flowScalePercent: 75,
+      hudProtect: 0.85,
+      maxRefreshHz: 60,
+    },
+  },
+  oled90: {
+    label: 'Deck OLED 90 FPS (3x)',
+    patch: {
+      enabled: true,
+      policy: 'fixed',
+      multiplier: 3,
+      flowScalePercent: 65,
+      hudProtect: 0.85,
+      maxRefreshHz: 90,
+    },
+  },
+  fast15w: {
+    label: '15W Быстрый (2x • 50%)',
+    patch: {
+      enabled: true,
+      policy: 'fixed',
+      multiplier: 2,
+      flowScalePercent: 50,
+      hudProtect: 0.85,
+    },
+  },
+  adapt60: {
+    label: 'Адаптивный 60 FPS',
+    patch: {
+      enabled: true,
+      policy: 'adaptive',
+      adaptiveTargetFps: 60,
+      flowScalePercent: 70,
+      hudProtect: 0.85,
+    },
+  },
+  adapt90: {
+    label: 'Адаптивный 90 FPS',
+    patch: {
+      enabled: true,
+      policy: 'adaptive',
+      adaptiveTargetFps: 90,
+      flowScalePercent: 65,
+      hudProtect: 0.85,
+      maxRefreshHz: 90,
+    },
+  },
+};
+
+/**
+ * Reliable SteamOS Game Mode clipboard copy:
+ * Uses document.execCommand('copy') on a focused <input> FIRST (works inside Steam CEF where
+ * navigator.clipboard.writeText rejects silently), plus backend wl-copy/xclip fallback.
+ */
+async function copyTextSteamDeck(text: string): Promise<boolean> {
+  let ok = false;
+
+  const input = document.createElement('input');
+  input.type = 'text';
+  input.value = text;
+  input.setAttribute('readonly', '');
+  input.style.position = 'fixed';
+  input.style.top = '0';
+  input.style.left = '-9999px';
+  input.style.opacity = '0';
+  document.body.appendChild(input);
+
+  try {
+    input.focus();
+    input.select();
+    input.setSelectionRange(0, text.length);
+    try {
+      ok = document.execCommand('copy');
+    } catch {
+      ok = false;
+    }
+  } finally {
+    document.body.removeChild(input);
+  }
+
+  if (!ok && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      ok = true;
+    } catch {
+      ok = false;
+    }
+  }
+
+  // Also sync OS clipboard via backend wl-copy / xclip so desktop/virtual-keyboard paste works
+  try {
+    const res = await copyClipboardBackend(text);
+    if (res?.ok) ok = true;
+  } catch {
+    // ignore backend errors if CEF copy already succeeded
+  }
+
+  return ok;
+}
+
+// ==================== Steam Launch Options Helpers ====================
+
+function getSteamAppsApi(): any {
+  return (globalThis as any).SteamClient?.Apps;
+}
+
+function getInstalledSteamGames(): InstalledGame[] {
+  const store = (globalThis as any).collectionStore;
+  const rawApps = [
+    ...(store?.localGamesCollection?.allApps ?? []),
+    ...(store?.deckDesktopApps?.allApps ?? []),
+  ];
+  const map = new Map<number, InstalledGame & { sortKey: string }>();
+  for (const app of rawApps) {
+    const appId = Number(app?.appid);
+    if (!Number.isInteger(appId) || appId <= 0 || map.has(appId)) continue;
+    const isShortcut =
+      app.app_type === 1073741824 ||
+      (typeof app.BIsShortcut === 'function' && app.BIsShortcut());
+    if (!isShortcut && app.app_type !== undefined && app.app_type !== 1) continue;
+    const name = (app.display_name || String(appId)).trim();
+    map.set(appId, {
+      appId,
+      name,
+      isShortcut,
+      sortKey: (app.sort_as || name).toLocaleLowerCase(),
+    });
+  }
+  return [...map.values()]
+    .sort((a, b) => a.sortKey.localeCompare(b.sortKey))
+    .map(({ appId, name, isShortcut }) => ({ appId, name, isShortcut }));
+}
+
+function canEditSteamLaunchOptions(): boolean {
+  const apps = getSteamAppsApi();
+  return (
+    typeof apps?.RegisterForAppDetails === 'function' &&
+    typeof apps?.SetAppLaunchOptions === 'function'
+  );
+}
+
+function hasSkyFgInOptions(opts: string): boolean {
+  return /(^|\s)(?:[^\s]*\/)?skyfg-run(\s|$)/.test(opts);
+}
+
+function toggleSkyFgInOptions(opts: string, launcherPath: string, enable: boolean): string {
+  const trimmed = (opts || '').trim();
+  if (enable) {
+    if (hasSkyFgInOptions(trimmed)) return trimmed;
+    if (!trimmed) return `${launcherPath} %command%`;
+    if (trimmed.includes('%command%')) {
+      return `${launcherPath} ${trimmed}`;
+    }
+    return `${launcherPath} %command% ${trimmed}`;
+  } else {
+    if (!trimmed) return '';
+    let cleaned = trimmed
+      .replace(/(^|\s)(?:[^\s]*\/)?skyfg-run(?=\s|$)/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (cleaned === '%command%') cleaned = '';
+    return cleaned;
+  }
+}
+
+const GameRow: React.FC<{ game: InstalledGame; launcherPath: string }> = ({ game, launcherPath }) => {
+  const [launchOpts, setLaunchOpts] = useState<string | null>(null);
+
+  useEffect(() => {
+    const apps = getSteamAppsApi();
+    if (!apps?.RegisterForAppDetails) return undefined;
+    let alive = true;
+    const reg = apps.RegisterForAppDetails(game.appId, (details: any) => {
+      if (!alive) return;
+      const val = game.isShortcut ? details?.strShortcutLaunchOptions : details?.strLaunchOptions;
+      if (typeof val === 'string') setLaunchOpts(val);
+    });
+    return () => {
+      alive = false;
+      reg?.unregister?.();
+    };
+  }, [game.appId, game.isShortcut]);
+
+  const enabled = launchOpts !== null ? hasSkyFgInOptions(launchOpts) : false;
+
+  const onToggle = (next: boolean) => {
+    const apps = getSteamAppsApi();
+    const setter = game.isShortcut ? apps?.SetShortcutLaunchOptions : apps?.SetAppLaunchOptions;
+    if (typeof setter !== 'function') return;
+    const updated = toggleSkyFgInOptions(launchOpts || '', launcherPath, next);
+    setLaunchOpts(updated);
+    setter.call(apps, game.appId, updated);
+    toaster.toast({
+      title: 'SkyFG',
+      body: next ? `Добавлено в «${game.name}»` : `Убрано из «${game.name}»`,
+    });
+  };
+
+  return (
+    <ToggleField
+      label={game.name}
+      description={
+        launchOpts === null
+          ? 'Загрузка...'
+          : enabled
+            ? 'SkyFG включён в параметрах запуска'
+            : game.isShortcut
+              ? 'Сторонняя игра'
+              : 'Выключено'
+      }
+      disabled={launchOpts === null}
+      checked={enabled}
+      onChange={onToggle}
+    />
+  );
+};
+
+const ManageGamesModal: React.FC<{ launcherPath: string; closeModal?: () => void }> = ({
+  launcherPath,
+  closeModal,
+}) => {
+  const [query, setQuery] = useState('');
+  const allGames = useMemo(() => getInstalledSteamGames(), []);
+  const filtered = useMemo(() => {
+    const q = query.trim().toLocaleLowerCase();
+    if (!q) return allGames;
+    return allGames.filter((g) => g.name.toLocaleLowerCase().includes(q));
+  }, [allGames, query]);
+
+  return (
+    <ConfirmModal
+      strTitle="Добавить SkyFG в игры Steam"
+      strOKButtonText="Готово"
+      bAlertDialog
+      onOK={closeModal}
+      onCancel={closeModal}
+    >
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', maxHeight: '60vh' }}>
+        <TextField
+          label="Поиск игры"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+        />
+        <div style={{ overflowY: 'auto', maxHeight: '42vh', paddingRight: '4px' }}>
+          {filtered.length === 0 ? (
+            <div style={{ fontSize: '12px', opacity: 0.7, padding: '12px 0' }}>
+              Установленные игры не найдены.
+            </div>
+          ) : (
+            filtered.map((game) => (
+              <GameRow key={game.appId} game={game} launcherPath={launcherPath} />
+            ))
+          )}
+        </div>
+      </div>
+    </ConfirmModal>
+  );
+};
+
+// ==================== Main QAM Panel ====================
 
 const Content: React.FC = () => {
   const [cfg, setCfg] = useState<SkyFgConfig | null>(null);
   const [status, setStatus] = useState<LiveStatus>({ active: false, state: 'idle' });
   const [env, setEnv] = useState<EnvStatus | null>(null);
   const [busy, setBusy] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const [selectedPreset, setSelectedPreset] = useState<string>('deck60');
 
   const refreshAll = useCallback(() => {
     getConfig().then(setCfg).catch(() => {});
@@ -106,10 +386,13 @@ const Content: React.FC = () => {
     saveConfig(patch).then(setCfg).catch(() => {});
   }, []);
 
-  const applyPreset = useCallback(
-    (name: string, patch: Partial<SkyFgConfig>) => {
-      update(patch);
-      toaster.toast({ title: 'SkyFG', body: `Пресет «${name}» применён` });
+  const handleSelectPreset = useCallback(
+    (presetId: string) => {
+      const preset = PRESET_MAP[presetId];
+      if (!preset) return;
+      setSelectedPreset(presetId);
+      update(preset.patch);
+      toaster.toast({ title: 'SkyFG', body: `Пресет: ${preset.label}` });
     },
     [update]
   );
@@ -143,33 +426,33 @@ const Content: React.FC = () => {
   const handleReset = useCallback(async () => {
     const next = await resetConfig();
     setCfg(next);
-    toaster.toast({ title: 'SkyFG', body: 'Настройки сброшены по умолчанию' });
+    toaster.toast({ title: 'SkyFG', body: 'Настройки сброшены' });
   }, []);
 
-  const handleCopyLaunch = useCallback(() => {
+  const handleCopyLaunch = useCallback(async () => {
     const cmd = env?.launchOption || '/home/deck/.local/bin/skyfg-run %command%';
-    try {
-      if (navigator.clipboard?.writeText) {
-        navigator.clipboard.writeText(cmd);
-      } else {
-        const ta = document.createElement('textarea');
-        ta.value = cmd;
-        document.body.appendChild(ta);
-        ta.select();
-        document.execCommand('copy');
-        document.body.removeChild(ta);
-      }
-      toaster.toast({ title: 'SkyFG', body: 'Команда запуска скопирована' });
-    } catch {
-      toaster.toast({ title: 'SkyFG', body: cmd });
+    const ok = await copyTextSteamDeck(cmd);
+    if (ok) {
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 2000);
+      toaster.toast({ title: 'SkyFG', body: 'Команда скопирована в буфер!' });
+    } else {
+      toaster.toast({ title: 'SkyFG', body: 'Используйте «Добавить в игры Steam» выше' });
     }
+  }, [env]);
+
+  const handleOpenGamesModal = useCallback(() => {
+    const launcherPath = env?.launchOption
+      ? env.launchOption.replace(/\s+%command%\s*$/, '')
+      : '/home/deck/.local/bin/skyfg-run';
+    showModal(<ManageGamesModal launcherPath={launcherPath} />);
   }, [env]);
 
   if (!cfg) {
     return (
       <PanelSection title="SkyFG">
         <PanelSectionRow>
-          <div style={{ fontSize: '12px', opacity: 0.8 }}>Загрузка настроек SkyFG...</div>
+          <div style={{ fontSize: '12px', opacity: 0.8 }}>Загрузка SkyFG...</div>
         </PanelSectionRow>
       </PanelSection>
     );
@@ -178,42 +461,48 @@ const Content: React.FC = () => {
   const srcFps = Math.round(status.sourceFps || 0);
   const outFps = Math.round(status.outputFps || 0);
   const stateText = STATE_LABELS[status.state || 'idle'] || status.state || 'Ожидание игры';
+  const steamApiReady = canEditSteamLaunchOptions();
 
   return (
     <>
-      {/* 1. Live Status Card */}
-      <PanelSection title={`SkyFG v${env?.version || '1.0.0'} • Статус`}>
+      {/* 1. Live Status Card (strictly 100% box-sizing, zero horizontal overflow) */}
+      <PanelSection title={`SkyFG v${env?.version || '1.0.1'}`}>
         <PanelSectionRow>
           <div
             style={{
+              width: '100%',
+              boxSizing: 'border-box',
+              overflow: 'hidden',
               padding: '8px 10px',
               borderRadius: '8px',
               background: status.active ? 'rgba(56, 189, 248, 0.14)' : 'rgba(255, 255, 255, 0.06)',
-              border: status.active ? '1px solid rgba(56, 189, 248, 0.35)' : '1px solid rgba(255, 255, 255, 0.1)',
+              border: status.active
+                ? '1px solid rgba(56, 189, 248, 0.35)'
+                : '1px solid rgba(255, 255, 255, 0.12)',
               fontSize: '12px',
-              lineHeight: 1.5,
+              lineHeight: 1.45,
             }}
           >
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <strong style={{ color: status.active ? '#7dd3fc' : '#e2e8f0' }}>
-                {status.active ? `● ${stateText} (${status.activeMultiplier || cfg.multiplier}x)` : `○ ${stateText}`}
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px' }}>
+              <strong style={{ color: status.active ? '#7dd3fc' : '#e2e8f0', minWidth: 0 }}>
+                {status.active ? `● ${stateText} ${status.activeMultiplier || cfg.multiplier}x` : `○ ${stateText}`}
               </strong>
               {status.active && srcFps > 0 ? (
-                <span style={{ fontFamily: 'monospace', fontWeight: 700, color: '#fbbf24' }}>
-                  {srcFps} → {outFps} FPS
+                <span style={{ fontFamily: 'monospace', fontWeight: 700, color: '#fbbf24', flexShrink: 0 }}>
+                  {srcFps}→{outFps}
                 </span>
               ) : null}
             </div>
             {status.width && status.height ? (
-              <div style={{ opacity: 0.8, fontSize: '11px', marginTop: 2 }}>
+              <div style={{ opacity: 0.82, fontSize: '11px', marginTop: 2, wordBreak: 'break-word' }}>
                 {status.width}×{status.height} • {status.format || 'SDR'}
                 {status.hdr ? ' • HDR' : ''}
                 {status.gpuMs ? ` • ${status.gpuMs.toFixed(1)} мс` : ''}
                 {status.compareMode ? ' • Сравнение' : ''}
               </div>
             ) : (
-              <div style={{ opacity: 0.7, fontSize: '11px', marginTop: 2 }}>
-                Запустите игру с параметром skyfg-run %command%
+              <div style={{ opacity: 0.72, fontSize: '11px', marginTop: 2 }}>
+                Добавьте SkyFG в игру ниже и запустите её
               </div>
             )}
           </div>
@@ -225,87 +514,41 @@ const Content: React.FC = () => {
               {busy
                 ? 'Установка...'
                 : env.needsUpdate
-                  ? `Обновить слой SkyFG до v${env.version}`
-                  : `Установить слой SkyFG v${env.version}`}
+                  ? `Обновить слой до v${env.version}`
+                  : `Установить слой v${env.version}`}
+            </ButtonItem>
+          </PanelSectionRow>
+        ) : null}
+
+        {steamApiReady ? (
+          <PanelSectionRow>
+            <ButtonItem layout="below" onClick={handleOpenGamesModal}>
+              Добавить SkyFG в игры Steam
             </ButtonItem>
           </PanelSectionRow>
         ) : null}
       </PanelSection>
 
-      {/* 2. Quick Presets */}
-      <PanelSection title="Быстрые пресеты (на лету)">
-        <PanelSectionRow>
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '6px', width: '100%' }}>
-            <ButtonItem
-              layout="below"
-              onClick={() =>
-                applyPreset('Deck 60 FPS (2x)', {
-                  enabled: true,
-                  policy: 'fixed',
-                  multiplier: 2,
-                  flowScalePercent: 75,
-                  hudProtect: 0.85,
-                  maxRefreshHz: 60,
-                })
-              }
-            >
-              60 FPS (2x)
-            </ButtonItem>
-            <ButtonItem
-              layout="below"
-              onClick={() =>
-                applyPreset('OLED 90 FPS (3x)', {
-                  enabled: true,
-                  policy: 'fixed',
-                  multiplier: 3,
-                  flowScalePercent: 65,
-                  hudProtect: 0.85,
-                  maxRefreshHz: 90,
-                })
-              }
-            >
-              OLED 90 (3x)
-            </ButtonItem>
-            <ButtonItem
-              layout="below"
-              onClick={() =>
-                applyPreset('Deck 15W (Быстрый)', {
-                  enabled: true,
-                  policy: 'fixed',
-                  multiplier: 2,
-                  flowScalePercent: 50,
-                  hudProtect: 0.85,
-                })
-              }
-            >
-              15W Быстрый
-            </ButtonItem>
-            <ButtonItem
-              layout="below"
-              onClick={() =>
-                applyPreset('Адаптивный 60', {
-                  enabled: true,
-                  policy: 'adaptive',
-                  adaptiveTargetFps: 60,
-                  flowScalePercent: 70,
-                  hudProtect: 0.85,
-                })
-              }
-            >
-              Авто 60 FPS
-            </ButtonItem>
-          </div>
-        </PanelSectionRow>
-      </PanelSection>
-
-      {/* 3. Main Live Controls */}
-      <PanelSection title="Генерация кадров (живые настройки)">
+      {/* 2. Main Live Controls (100% native full-width QAM rows) */}
+      <PanelSection title="Генерация кадров">
         <PanelSectionRow>
           <ToggleField
             label="Включить SkyFG"
-            description="Генерация кадров Fluid Cinema (без перезапуска игры)"
+            description="Меняется на лету без перезапуска"
             checked={cfg.enabled}
             onChange={(v) => update({ enabled: v })}
+          />
+        </PanelSectionRow>
+
+        <PanelSectionRow>
+          <DropdownItem
+            label="Пресет"
+            rgOptions={Object.entries(PRESET_MAP).map(([id, p]) => ({
+              data: id,
+              label: p.label,
+            }))}
+            selectedOption={selectedPreset}
+            onChange={(opt) => handleSelectPreset(String(opt.data))}
           />
         </PanelSectionRow>
 
@@ -314,7 +557,7 @@ const Content: React.FC = () => {
             label="Режим"
             rgOptions={[
               { data: 'fixed', label: 'Фиксированный (2x–4x)' },
-              { data: 'adaptive', label: 'Адаптивный целевой FPS' },
+              { data: 'adaptive', label: 'Адаптивный FPS' },
             ]}
             selectedOption={cfg.policy}
             onChange={(opt) => update({ policy: opt.data })}
@@ -324,7 +567,7 @@ const Content: React.FC = () => {
         {cfg.policy === 'fixed' ? (
           <PanelSectionRow>
             <SliderField
-              label="Множитель кадров"
+              label="Множитель"
               description="2x: 30→60 / 45→90 • 3x: 30→90"
               value={cfg.multiplier}
               min={2}
@@ -344,7 +587,7 @@ const Content: React.FC = () => {
           <PanelSectionRow>
             <SliderField
               label="Целевой FPS"
-              description="Автоподбор множителя под выбранную частоту"
+              description="Автоподбор множителя под FPS"
               value={cfg.adaptiveTargetFps}
               min={45}
               max={120}
@@ -357,8 +600,8 @@ const Content: React.FC = () => {
 
         <PanelSectionRow>
           <SliderField
-            label="Масштаб потока (Flow Scale %)"
-            description="75% баланс • 50% макс. скорость и ниже нагрузка на Steam Deck"
+            label="Flow Scale (%)"
+            description="75% баланс • 50% быстрее на 15W"
             value={cfg.flowScalePercent}
             min={25}
             max={100}
@@ -370,8 +613,8 @@ const Content: React.FC = () => {
 
         <PanelSectionRow>
           <SliderField
-            label="Защита HUD и прицела (%)"
-            description="Удерживает прицел, миникарту и интерфейс без искажений"
+            label="Защита HUD (%)"
+            description="Чёткий прицел и интерфейс"
             value={Math.round(cfg.hudProtect * 100)}
             min={0}
             max={100}
@@ -383,20 +626,20 @@ const Content: React.FC = () => {
 
         <PanelSectionRow>
           <ToggleField
-            label="Режим сравнения (Split-Screen)"
-            description="Слева оригинал, справа SkyFG — включается прямо в игре"
+            label="Сравнение (Split)"
+            description="Слева оригинал, справа SkyFG"
             checked={cfg.compareMode}
             onChange={(v) => update({ compareMode: v })}
           />
         </PanelSectionRow>
       </PanelSection>
 
-      {/* 4. Display & Advanced */}
-      <PanelSection title="Экран и дополнительно">
+      {/* 3. Display & Advanced */}
+      <PanelSection title="Экран и система">
         <PanelSectionRow>
           <ToggleField
-            label="Поддержка HDR10 / scRGB"
-            description="Нативная FP16 / PQ генерация для Steam Deck OLED"
+            label="HDR10 / scRGB"
+            description="Нативный FP16 / PQ для Deck OLED"
             checked={cfg.allowHdr}
             onChange={(v) => update({ allowHdr: v })}
           />
@@ -404,11 +647,11 @@ const Content: React.FC = () => {
 
         <PanelSectionRow>
           <DropdownItem
-            label="Лимит герцовки экрана"
+            label="Герцовка"
             rgOptions={[
-              { data: 60, label: '60 Гц (Steam Deck LCD)' },
-              { data: 90, label: '90 Гц (Steam Deck OLED)' },
-              { data: 120, label: '120 Гц (Внешний монитор)' },
+              { data: 60, label: '60 Гц (Deck LCD)' },
+              { data: 90, label: '90 Гц (Deck OLED)' },
+              { data: 120, label: '120 Гц' },
               { data: 144, label: '144 Гц' },
             ]}
             selectedOption={cfg.maxRefreshHz}
@@ -418,13 +661,13 @@ const Content: React.FC = () => {
 
         <PanelSectionRow>
           <DropdownItem
-            label="Синхронизация (Present Mode)"
-            description="Применяется при перезапуске игры"
+            label="Вывод (VSync)"
+            description="Нужен перезапуск игры"
             rgOptions={[
-              { data: 'auto', label: 'Авто (как в игре)' },
-              { data: 'fifo', label: 'FIFO (VSync, ровный frame-time)' },
-              { data: 'mailbox', label: 'Mailbox (меньше задержка)' },
-              { data: 'immediate', label: 'Immediate (без VSync)' },
+              { data: 'auto', label: 'Авто' },
+              { data: 'fifo', label: 'FIFO (ровный)' },
+              { data: 'mailbox', label: 'Mailbox' },
+              { data: 'immediate', label: 'Immediate' },
             ]}
             selectedOption={cfg.presentMode}
             onChange={(opt) => update({ presentMode: opt.data })}
@@ -433,8 +676,7 @@ const Content: React.FC = () => {
 
         <PanelSectionRow>
           <ToggleField
-            label="Диагностические логи"
-            description="Подробный вывод в stderr для отладки"
+            label="Логи отладки"
             checked={cfg.diagnostics}
             onChange={(v) => update({ diagnostics: v })}
           />
@@ -447,37 +689,36 @@ const Content: React.FC = () => {
         </PanelSectionRow>
       </PanelSection>
 
-      {/* 5. Launch Option & Layer Management */}
-      <PanelSection title="Параметр запуска Steam">
+      {/* 4. Manual Launch Option & Layer Management */}
+      <PanelSection title="Параметр запуска и слой">
         <PanelSectionRow>
-          <div style={{ fontSize: '11px', lineHeight: 1.4, opacity: 0.85 }}>
-            Откройте <strong>Свойства игры → Параметры запуска</strong> и вставьте:
-            <div
-              style={{
-                marginTop: 6,
-                padding: '6px 8px',
-                borderRadius: 6,
-                background: 'rgba(0,0,0,0.4)',
-                fontFamily: 'monospace',
-                fontSize: '10.5px',
-                wordBreak: 'break-all',
-                color: '#7dd3fc',
-              }}
-            >
-              {env?.launchOption || '/home/deck/.local/bin/skyfg-run %command%'}
-            </div>
+          <div
+            style={{
+              width: '100%',
+              boxSizing: 'border-box',
+              padding: '6px 8px',
+              borderRadius: '6px',
+              background: 'rgba(0,0,0,0.4)',
+              fontFamily: 'monospace',
+              fontSize: '10px',
+              wordBreak: 'break-all',
+              color: '#7dd3fc',
+              lineHeight: 1.35,
+            }}
+          >
+            {env?.launchOption || '/home/deck/.local/bin/skyfg-run %command%'}
           </div>
         </PanelSectionRow>
 
         <PanelSectionRow>
           <ButtonItem layout="below" onClick={handleCopyLaunch}>
-            Скопировать параметр запуска
+            {copied ? '✓ Скопировано!' : 'Скопировать команду'}
           </ButtonItem>
         </PanelSectionRow>
 
         <PanelSectionRow>
           <ButtonItem layout="below" disabled={busy} onClick={handleInstall}>
-            {env?.layerInstalled ? 'Переустановить слой SkyFG' : 'Установить слой SkyFG'}
+            {env?.layerInstalled ? 'Переустановить слой' : 'Установить слой'}
           </ButtonItem>
         </PanelSectionRow>
 

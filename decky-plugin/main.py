@@ -5,10 +5,11 @@ import json
 import os
 import shutil
 import stat
+import subprocess
 from pathlib import Path
 from typing import Any, Dict
 
-SKYFG_VERSION = "1.0.0"
+SKYFG_VERSION = "1.0.1"
 
 DEFAULT_CONFIG: Dict[str, Any] = {
     "enabled": True,
@@ -285,6 +286,56 @@ class Plugin:
             }
         except Exception as exc:
             return {"ok": False, "message": f"Ошибка удаления: {exc}"}
+
+    async def copy_to_clipboard(self, text: str) -> Dict[str, Any]:
+        """Write text to the desktop user's X11/Wayland clipboard on SteamOS as a reliable fallback."""
+        if not isinstance(text, str) or not text:
+            return {"ok": False}
+        uid = None
+        gid = None
+        try:
+            st = os.stat(_user_home())
+            uid, gid = st.st_uid, st.st_gid
+        except Exception:
+            pass
+
+        env = dict(os.environ)
+        if uid is not None:
+            runtime_dir = f"/run/user/{uid}"
+            env.setdefault("XDG_RUNTIME_DIR", runtime_dir)
+            # Detect active Gamescope / Wayland / X11 display sockets for user deck
+            if "WAYLAND_DISPLAY" not in env and os.path.isdir(runtime_dir):
+                for name in ("gamescope-0", "wayland-0"):
+                    if os.path.exists(os.path.join(runtime_dir, name)):
+                        env["WAYLAND_DISPLAY"] = name
+                        break
+            env.setdefault("DISPLAY", ":0")
+
+        candidates = [
+            ["wl-copy"],
+            ["xclip", "-selection", "clipboard"],
+            ["xsel", "--clipboard", "--input"],
+        ]
+        for cmd in candidates:
+            if not shutil.which(cmd[0]):
+                continue
+            try:
+                kwargs: Dict[str, Any] = {
+                    "input": text.encode("utf-8"),
+                    "stdout": subprocess.DEVNULL,
+                    "stderr": subprocess.DEVNULL,
+                    "env": env,
+                    "timeout": 2,
+                }
+                if hasattr(os, "geteuid") and os.geteuid() == 0 and uid is not None and gid is not None:
+                    kwargs["user"] = uid
+                    kwargs["group"] = gid
+                res = subprocess.run(cmd, **kwargs)
+                if res.returncode == 0:
+                    return {"ok": True, "tool": cmd[0]}
+            except Exception:
+                continue
+        return {"ok": False}
 
     async def _main(self) -> None:
         _ensure_dir(_config_path().parent)

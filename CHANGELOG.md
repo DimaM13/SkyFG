@@ -3,6 +3,13 @@
 All notable changes to **SkyFG** are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/).
 
+## [1.0.1] - 2026-12-05
+
+### Fixed & Improved (Steam Deck Decky UI)
+- Fixed horizontal overflow in Steam Deck Quick Access Menu by replacing the 2-column preset button grid with native full-width QAM controls (`DropdownItem` presets + properly bounded status boxes).
+- Fixed SteamOS Game Mode clipboard copy (`document.execCommand('copy')` on a focused `<input>` first + backend `wl-copy`/`xclip`/`xsel` sync).
+- Added **1-click «Добавить SkyFG в игры Steam»** modal using Steam's native `SteamClient.Apps` API (`SetAppLaunchOptions` / `SetShortcutLaunchOptions`) with search and per-game ON/OFF toggles — no manual typing or pasting required.
+
 ## [1.0.0] - 2026-12-05
 
 Initial release of **SkyFG** — native Vulkan 1.2 Frame Generation Layer for Steam Deck, SteamOS, and Linux gaming built on **SkyFrame Fluid Cinema**.
