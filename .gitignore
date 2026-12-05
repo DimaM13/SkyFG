@@ -1,6 +1,10 @@
 build/
+build-linux/
+release/
 out/
 dist/
+decky-plugin/dist/
+decky-plugin/package-lock.json
 *.so
 *.dll
 *.dylib

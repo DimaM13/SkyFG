@@ -1,0 +1,9 @@
+{
+  global:
+    vkNegotiateLoaderLayerInterfaceVersion;
+    vkGetInstanceProcAddr;
+    vkGetDeviceProcAddr;
+    skyfg_layer_version;
+  local:
+    *;
+};

@@ -24,25 +24,23 @@ Current version: **`1.0.0`** (see [VERSION](VERSION) and [CHANGELOG.md](CHANGELO
 
 ---
 
-## Quick Install on Steam Deck / SteamOS
+## Quick Install on Steam Deck (Decky Loader — Recommended)
 
-```bash
-git clone https://github.com/DimaM13/SkyFG.git
-cd SkyFG
-./launcher/install-steamos.sh
-```
-
-Then in Steam → **Game Properties → Launch Options**:
+1. Install **Decky Loader** on your Steam Deck (if not installed yet).
+2. Download **`SkyFG-Decky-v1.0.0.zip`** from the [Latest GitHub Release](https://github.com/DimaM13/SkyFG/releases/latest).
+3. In SteamOS Game Mode, open **Decky Settings → Developer → Install Plugin from Zip** and select `SkyFG-Decky-v1.0.0.zip`.
+4. Open the **SkyFG** panel in the Quick Access Menu (`...`). It automatically installs the bundled native `libVkLayer_skyfg.so` (x86_64) and `skyfg-run` launcher — no terminal required!
+5. Open any game's **Properties → Launch Options** in Steam and paste:
 
 ```text
 /home/deck/.local/bin/skyfg-run %command%
 ```
 
-*(Optional)* Edit live settings at `~/.config/skyfg/config.json` or install `decky-plugin/` into Decky Loader for Game Mode Quick Access controls.
+6. Launch the game and tune presets (`60 FPS 2x`, `OLED 90 3x`, `15W Fast`, `Adaptive 60`), `Flow Scale`, `HUD / Crosshair Protection`, and **Live Split-Screen Compare Mode** live while playing!
 
 ---
 
-## Building from Source
+## Manual Install from Source (SteamOS / Desktop Linux)
 
 ### Linux / SteamOS (`libVkLayer_skyfg.so`)
 
