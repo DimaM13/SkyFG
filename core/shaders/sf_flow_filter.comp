@@ -1,0 +1,107 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uRawFlow;
+layout(set = 0, binding = 1) uniform sampler2D uSrcFeat;
+layout(set = 0, binding = 2) uniform sampler2D uDstFeat;
+layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D uDstFilt;
+
+layout(push_constant) uniform PC {
+    int sizeX;
+    int sizeY;
+    int level;
+    int pad;
+} pc;
+
+const vec4 W_FEAT = vec4(0.32, 0.48, 0.10, 0.10);
+
+float evalPhoto(vec2 p, vec2 v, vec2 invSz, bool fast5) {
+    vec2 q = p + v;
+    float c = 2.0 * dot(abs(texture(uSrcFeat, (p + 0.5) * invSz) - texture(uDstFeat, (q + 0.5) * invSz)), W_FEAT);
+    c += dot(abs(texture(uSrcFeat, (p + vec2(-1.0, 0.0) + 0.5) * invSz) - texture(uDstFeat, (q + vec2(-1.0, 0.0) + 0.5) * invSz)), W_FEAT);
+    c += dot(abs(texture(uSrcFeat, (p + vec2( 1.0, 0.0) + 0.5) * invSz) - texture(uDstFeat, (q + vec2( 1.0, 0.0) + 0.5) * invSz)), W_FEAT);
+    c += dot(abs(texture(uSrcFeat, (p + vec2(0.0, -1.0) + 0.5) * invSz) - texture(uDstFeat, (q + vec2(0.0, -1.0) + 0.5) * invSz)), W_FEAT);
+    c += dot(abs(texture(uSrcFeat, (p + vec2(0.0,  1.0) + 0.5) * invSz) - texture(uDstFeat, (q + vec2(0.0,  1.0) + 0.5) * invSz)), W_FEAT);
+    if (fast5) return c * (1.0 / 6.0);
+    c += 0.75 * dot(abs(texture(uSrcFeat, (p + vec2(-1.0, -1.0) + 0.5) * invSz) - texture(uDstFeat, (q + vec2(-1.0, -1.0) + 0.5) * invSz)), W_FEAT);
+    c += 0.75 * dot(abs(texture(uSrcFeat, (p + vec2( 1.0, -1.0) + 0.5) * invSz) - texture(uDstFeat, (q + vec2( 1.0, -1.0) + 0.5) * invSz)), W_FEAT);
+    c += 0.75 * dot(abs(texture(uSrcFeat, (p + vec2(-1.0,  1.0) + 0.5) * invSz) - texture(uDstFeat, (q + vec2(-1.0,  1.0) + 0.5) * invSz)), W_FEAT);
+    c += 0.75 * dot(abs(texture(uSrcFeat, (p + vec2( 1.0,  1.0) + 0.5) * invSz) - texture(uDstFeat, (q + vec2( 1.0,  1.0) + 0.5) * invSz)), W_FEAT);
+    return c * (1.0 / 9.0);
+}
+
+void main() {
+    ivec2 ip = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz = ivec2(pc.sizeX, pc.sizeY);
+    if (ip.x >= sz.x || ip.y >= sz.y) return;
+
+    vec2 p = vec2(ip);
+    vec2 invSz = 1.0 / vec2(sz);
+    bool fast5 = (pc.level == 0);
+    vec4 cFeat = texelFetch(uSrcFeat, ip, 0);
+
+    vec4 cRaw = texelFetch(uRawFlow, ip, 0);
+    vec2 propV = cRaw.xy;
+    float propC = cRaw.z;
+    bool jumped = false;
+    if (pc.level <= 1) {
+        const ivec2 JUMPS[4] = ivec2[4](ivec2(-2, 0), ivec2(2, 0), ivec2(0, -2), ivec2(0, 2));
+        for (int k = 0; k < 4; k++) {
+            ivec2 jp = clamp(ip + JUMPS[k], ivec2(0), sz - 1);
+            vec2 cand = texelFetch(uRawFlow, jp, 0).xy;
+            float cc = evalPhoto(p, cand, invSz, fast5);
+            if (cc + 0.008 < propC) {
+                propC = cc;
+                propV = cand;
+                jumped = true;
+            }
+        }
+    }
+
+    vec2 V[9];
+    float W[9];
+    int idx = 0;
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            ivec2 np = clamp(ip + ivec2(dx, dy), ivec2(0), sz - 1);
+            vec4 rf = (dx == 0 && dy == 0) ? vec4(propV, propC, 0.0) : texelFetch(uRawFlow, np, 0);
+            vec4 nf = texelFetch(uSrcFeat, np, 0);
+            float dyc = cFeat.r - nf.r;
+            float dcc = abs(cFeat.b - nf.b) + abs(cFeat.a - nf.a);
+            float wCol = exp(-(dyc * dyc) / (2.0 * 0.075 * 0.075) - (dcc * dcc) / (2.0 * 0.09 * 0.09));
+            float wErr = exp(-rf.z / 0.075);
+            float wSp = (dx == 0 && dy == 0) ? (jumped ? 2.25 : 1.25) : 1.0;
+            V[idx] = rf.xy;
+            W[idx] = wCol * wErr * wSp;
+            idx++;
+        }
+    }
+
+    float bestScore = 1e9;
+    vec2 medV = V[4];
+    for (int i = 0; i < 9; i++) {
+        float dSum = 0.0;
+        for (int j = 0; j < 9; j++) {
+            vec2 dv = V[i] - V[j];
+            dSum += W[j] * sqrt(dot(dv, dv) + 1e-4);
+        }
+        if (dSum < bestScore) {
+            bestScore = dSum;
+            medV = V[i];
+        }
+    }
+
+    vec2 num = vec2(0.0);
+    float den = 0.0;
+    for (int i = 0; i < 9; i++) {
+        vec2 dv = V[i] - medV;
+        float wFlow = exp(-dot(dv, dv) / (2.0 * 1.6 * 1.6));
+        float wi = W[i] * wFlow;
+        num += wi * V[i];
+        den += wi;
+    }
+    vec2 finalV = num / max(den, 1e-6);
+    float photo = evalPhoto(p, finalV, invSz, fast5);
+    imageStore(uDstFilt, ip, vec4(finalV, photo, 0.0));
+}

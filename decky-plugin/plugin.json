@@ -1,0 +1,11 @@
+{
+  "name": "SkyFG — Frame Generation",
+  "author": "SkyFrame Team",
+  "flags": [],
+  "api_version": 1,
+  "publish": {
+    "tags": ["vulkan", "framegen", "skyframe", "steam-deck", "steamos"],
+    "description": "SkyFG brings native Vulkan 1.2 Fluid Cinema frame generation (2x-4x, Adaptive FPS, HDR, HUD protection, and live Split-Screen Compare) to Steam Deck and SteamOS with zero external DLLs.",
+    "image": ""
+  }
+}

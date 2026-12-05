@@ -1,0 +1,64 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uFlowIn;
+layout(set = 0, binding = 1) uniform sampler2D uWeightIn;
+layout(set = 0, binding = 2) uniform sampler2D uStaticTex;
+layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D uFlowOut;
+layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D uWeightOut;
+
+layout(push_constant) uniform PC {
+    int srcW;
+    int srcH;
+    int dstW;
+    int dstH;
+    int firstPass;
+    int pad;
+} pc;
+
+void main() {
+    ivec2 ip = ivec2(gl_GlobalInvocationID.xy);
+    if (ip.x >= pc.dstW || ip.y >= pc.dstH) return;
+
+    // Overlapping Gaussian-weighted reliability downsample (eliminates 22x22 coarse box squares)
+    vec2 scale = vec2(float(pc.srcW), float(pc.srcH)) / vec2(float(pc.dstW), float(pc.dstH));
+    vec2 center = (vec2(ip) + 0.5) * scale;
+    ivec2 base = ivec2(floor(center));
+
+    int rLo = -2;
+    int rHi = (pc.firstPass != 0) ? 3 : 2;
+    float inv2s2 = (pc.firstPass != 0) ? (1.0 / (2.0 * 1.85 * 1.85)) : (1.0 / (2.0 * 1.20 * 1.20));
+
+    vec4 sumF = vec4(0.0);
+    float sumW = 0.0;
+    float sumG = 0.0;
+
+    for (int oy = rLo; oy <= rHi; oy++) {
+        int sy = clamp(base.y + oy, 0, pc.srcH - 1);
+        float ry = (float(sy) + 0.5) - center.y;
+        for (int ox = rLo; ox <= rHi; ox++) {
+            int sx = clamp(base.x + ox, 0, pc.srcW - 1);
+            float rx = (float(sx) + 0.5) - center.x;
+            float gw = exp(-(rx * rx + ry * ry) * inv2s2);
+            ivec2 sp = ivec2(sx, sy);
+            vec4 f = texelFetch(uFlowIn, sp, 0);
+            vec4 wv = texelFetch(uWeightIn, sp, 0);
+            if (pc.firstPass != 0) {
+                bool valid = (max(wv.x, wv.y) > 0.02);
+                float sm = texelFetch(uStaticTex, sp, 0).r;
+                float rel = (valid && sm <= 0.45) ? clamp(1.0 - wv.w, 0.04, 1.0) : 0.0;
+                float rw = rel * rel;
+                sumF += (gw * rw) * f;
+                sumW += gw * rw;
+            } else {
+                sumF += gw * f;
+                sumW += gw * wv.r;
+            }
+            sumG += gw;
+        }
+    }
+    float invG = 1.0 / max(sumG, 1e-6);
+    imageStore(uFlowOut, ip, sumF * invG);
+    imageStore(uWeightOut, ip, vec4(sumW * invG, 0.0, 0.0, 0.0));
+}

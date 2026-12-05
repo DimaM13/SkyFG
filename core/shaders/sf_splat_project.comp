@@ -1,0 +1,74 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uCleanF;
+layout(set = 0, binding = 1) uniform sampler2D uCleanB;
+layout(set = 0, binding = 2) uniform sampler2D uStaticTex;
+layout(std430, set = 0, binding = 3) readonly buffer MetaBuf {
+    vec4 cam;
+};
+layout(std430, set = 0, binding = 4) buffer SplatBuf {
+    int splatData[];
+};
+
+layout(push_constant) uniform PC {
+    int sizeX;
+    int sizeY;
+    float t;
+    float pad;
+} pc;
+
+void splatOne(ivec2 ip, vec4 pairVal, float smask, vec2 camVec, float scaleT, int dirOffset) {
+    vec2 v = pairVal.xy;
+    float photo = clamp(pairVal.z, 0.0, 1.0);
+    float occ = clamp(pairVal.w, 0.0, 1.0);
+
+    // Zero-Confetti Guard: drop wild high-occlusion + mismatched outliers
+    float dvCam = length(v - camVec);
+    if (occ > 0.72 && photo > 0.045 && dvCam > 2.5 && smask <= 0.45) return;
+
+    float relPhoto = clamp(1.0 - photo * 5.5, 0.0, 1.0);
+    float relFb = clamp(1.0 - occ, 0.0, 1.0);
+    float relFg = clamp(dvCam / 8.0, 0.0, 1.0) * relFb;
+    // High-contrast exponential Softmax Z-buffer (clean FG beats occluded BG ~300:1)
+    float zW = clamp(exp(3.2 * relFb + 2.2 * relPhoto + 2.8 * relFg + 2.2 * smask - 2.2), 0.03, 1200.0);
+
+    vec2 vc = clamp(v, vec2(-160.0), vec2(160.0));
+    vec2 q = vec2(ip) + scaleT * v;
+    ivec2 q0 = ivec2(floor(q));
+    vec2 f = q - vec2(q0);
+
+    for (int dy = 0; dy <= 1; dy++) {
+        float wy = (dy == 0) ? (1.0 - f.y) : f.y;
+        int ty = q0.y + dy;
+        if (ty < 0 || ty >= pc.sizeY) continue;
+        for (int dx = 0; dx <= 1; dx++) {
+            int tx = q0.x + dx;
+            if (tx < 0 || tx >= pc.sizeX) continue;
+            float wx = (dx == 0) ? (1.0 - f.x) : f.x;
+            float bW = wx * wy;
+            if (bW < 0.02) continue;
+            int wi = clamp(int(round(zW * bW * 3.0)), 1, 1024);
+            int base = (dirOffset + ty * pc.sizeX + tx) * 5;
+            atomicAdd(splatData[base + 0], wi);
+            atomicAdd(splatData[base + 1], int(round(float(wi) * vc.x * 16.0)));
+            atomicAdd(splatData[base + 2], int(round(float(wi) * vc.y * 16.0)));
+            atomicAdd(splatData[base + 3], int(round(float(wi) * occ * 256.0)));
+            atomicAdd(splatData[base + 4], int(round(float(wi) * photo * 256.0)));
+        }
+    }
+}
+
+void main() {
+    ivec2 ip = ivec2(gl_GlobalInvocationID.xy);
+    if (ip.x >= pc.sizeX || ip.y >= pc.sizeY) return;
+
+    int nPix = pc.sizeX * pc.sizeY;
+    float smask = texelFetch(uStaticTex, ip, 0).r;
+    vec4 pf = texelFetch(uCleanF, ip, 0);
+    vec4 pb = texelFetch(uCleanB, ip, 0);
+
+    splatOne(ip, pf, smask, cam.xy, pc.t, 0);
+    splatOne(ip, pb, smask, cam.zw, 1.0 - pc.t, nPix);
+}

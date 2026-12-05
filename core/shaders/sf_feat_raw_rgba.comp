@@ -1,0 +1,68 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uSrcRgba;
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D uDst;
+
+layout(push_constant) uniform PC {
+    int dstW;
+    int dstH;
+    float srcW;
+    float srcH;
+    int transferMode; // 0 = sRGB/Gamma UNORM, 1 = Linear FP16 (sRGB/scRGB), 2 = PQ HDR10
+    int colorMatrix;  // 0 = BT.709, 1 = BT.2020
+} pc;
+
+vec3 toPerceptualRgb(vec3 c) {
+    if (pc.transferMode == 1) {
+        // Linear FP16 (from sRGB swapchain or scRGB HDR): tone-compress highlights above 1.0
+        // smoothly so optical flow tracks both dark interiors and HDR speculars cleanly.
+        vec3 pos = max(c, vec3(0.0));
+        vec3 comp = pos / (1.0 + max(pos - vec3(1.0), vec3(0.0)) * 0.5);
+        return pow(clamp(comp, 0.0, 1.0), vec3(1.0 / 2.2));
+    }
+    // transferMode 0 (sRGB/Gamma) and 2 (PQ HDR10) are already perceptually uniform in [0, 1]
+    return clamp(c, 0.0, 1.0);
+}
+
+vec3 rgbToYcc(vec3 rgb) {
+    vec3 p = toPerceptualRgb(rgb);
+    float y;
+    float cb;
+    float cr;
+    if (pc.colorMatrix == 1) {
+        // BT.2020
+        y  = dot(p, vec3(0.2627, 0.6780, 0.0593));
+        cb = clamp(0.5 + (p.b - y) * 0.531519, 0.0, 1.0);
+        cr = clamp(0.5 + (p.r - y) * 0.678150, 0.0, 1.0);
+    } else {
+        // BT.709
+        y  = dot(p, vec3(0.2126, 0.7152, 0.0722));
+        cb = clamp(0.5 + (p.b - y) * 0.538909, 0.0, 1.0);
+        cr = clamp(0.5 + (p.r - y) * 0.635001, 0.0, 1.0);
+    }
+    return vec3(clamp(y, 0.0, 1.0), cb, cr);
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= pc.dstW || p.y >= pc.dstH) return;
+
+    vec2 dstSize = vec2(float(pc.dstW), float(pc.dstH));
+    vec2 srcSize = vec2(pc.srcW, pc.srcH);
+    vec2 scale = srcSize / dstSize;
+    vec2 center = (vec2(p) + 0.5) * scale;
+    vec2 invSrc = 1.0 / srcSize;
+    vec2 q = scale * 0.25;
+
+    // 4-tap supersampled box downscale (eliminates shimmering/aliasing on thin game geometry)
+    vec3 ycc = 0.25 * (
+        rgbToYcc(texture(uSrcRgba, (center + vec2(-q.x, -q.y)) * invSrc).rgb) +
+        rgbToYcc(texture(uSrcRgba, (center + vec2( q.x, -q.y)) * invSrc).rgb) +
+        rgbToYcc(texture(uSrcRgba, (center + vec2(-q.x,  q.y)) * invSrc).rgb) +
+        rgbToYcc(texture(uSrcRgba, (center + vec2( q.x,  q.y)) * invSrc).rgb)
+    );
+
+    imageStore(uDst, p, vec4(ycc.x, 0.5, ycc.y, ycc.z));
+}

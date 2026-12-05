@@ -1,0 +1,50 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uTFlowMid;
+layout(set = 0, binding = 1) uniform sampler2D uTMaskClean;
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D uTFlowOut;
+
+layout(push_constant) uniform PC {
+    int sizeX;
+    int sizeY;
+} pc;
+
+void main() {
+    ivec2 ip = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz = ivec2(pc.sizeX, pc.sizeY);
+    if (ip.x >= sz.x || ip.y >= sz.y) return;
+
+    vec4 cF = texelFetch(uTFlowMid, ip, 0);
+    vec4 cM = texelFetch(uTMaskClean, ip, 0);
+
+    // Early-out on static subtitles/letterbox and crisp zero-chaos pixels (zero overhead & zero blur)
+    if (cM.w > 0.45) {
+        imageStore(uTFlowOut, ip, vec4(0.0));
+        return;
+    }
+    float pW = clamp((cM.z - 0.16) / 0.34, 0.0, 1.0);
+    if (pW <= 0.001) {
+        imageStore(uTFlowOut, ip, cF);
+        return;
+    }
+
+    float sig = 0.55 + 3.65 * pW;
+    float inv2s2 = 1.0 / (2.0 * sig * sig);
+    vec4 numF = vec4(0.0);
+    float den = 0.0;
+
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            ivec2 np = clamp(ip + ivec2(dx, dy), ivec2(0), sz - 1);
+            vec4 nf = texelFetch(uTFlowMid, np, 0);
+            float spW = (dx == 0 && dy == 0) ? 2.0 : ((dx == 0 || dy == 0) ? 1.0 : 0.70);
+            vec4 d = nf - cF;
+            float wt = exp(-dot(d, d) * inv2s2) * spW;
+            numF += wt * nf;
+            den += wt;
+        }
+    }
+    imageStore(uTFlowOut, ip, mix(cF, numF / max(den, 1e-6), pW));
+}

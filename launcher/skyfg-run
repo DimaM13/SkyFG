@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# SkyFG managed launch wrapper for SteamOS / Steam Deck / Linux
+# Steam Launch Options: ~/.local/bin/skyfg-run %command%
+set -euo pipefail
+
+SKYFG_DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/skyfg"
+SKYFG_LAYER_DIR="${SKYFG_DATA_DIR}/implicit_layer.d"
+SKYFG_CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/skyfg"
+SKYFG_CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/skyfg"
+
+mkdir -p "${SKYFG_CONFIG_DIR}" "${SKYFG_CACHE_DIR}"
+
+# 1. Enable SkyFG Vulkan implicit layer & expose private manifest dir inside Steam Linux Runtime / Proton
+export ENABLE_SKYFG=1
+unset DISABLE_SKYFG || true
+
+if [[ -d "${SKYFG_LAYER_DIR}" ]]; then
+    if [[ -n "${VK_ADD_IMPLICIT_LAYER_PATH:-}" ]]; then
+        export VK_ADD_IMPLICIT_LAYER_PATH="${SKYFG_LAYER_DIR}:${VK_ADD_IMPLICIT_LAYER_PATH}"
+    else
+        export VK_ADD_IMPLICIT_LAYER_PATH="${SKYFG_LAYER_DIR}"
+    fi
+fi
+
+# 2. Gamescope WSI isolation (Gamescope compositor stays active; only the conflicting WSI layer is bypassed)
+if [[ "${SKYFG_KEEP_GAMESCOPE_WSI:-0}" != "1" ]]; then
+    export DISABLE_GAMESCOPE_WSI=1
+    unset ENABLE_GAMESCOPE_WSI || true
+fi
+
+# 3. Disable competing frame-generation layers to avoid double-injection / deadlocks
+export DISABLE_LSFG=1
+export DISABLE_MAKO=1
+export ENABLE_LSFG=0
+export ENABLE_MAKO=0
+
+# 4. Per-game Steam AppID profile resolution (falls back to global ~/.config/skyfg/config.json)
+APP_ID="${SteamAppId:-${STEAM_COMPAT_APP_ID:-}}"
+if [[ -z "${SKYFG_CONFIG:-}" ]]; then
+    if [[ -n "${APP_ID}" && -f "${SKYFG_CONFIG_DIR}/profiles/${APP_ID}.json" ]]; then
+        export SKYFG_CONFIG="${SKYFG_CONFIG_DIR}/profiles/${APP_ID}.json"
+    else
+        export SKYFG_CONFIG="${SKYFG_CONFIG_DIR}/config.json"
+    fi
+fi
+export SKYFG_STATUS_FILE="${SKYFG_STATUS_FILE:-${SKYFG_CACHE_DIR}/status.json}"
+
+# 5. Low-latency Proton DXVK / VKD3D queue depth (keeps input lag minimal with frame generation)
+if [[ "${SKYFG_ANTI_LAG:-1}" == "1" ]]; then
+    if [[ -n "${DXVK_CONFIG:-}" ]]; then
+        export DXVK_CONFIG="${DXVK_CONFIG};dxgi.maxFrameLatency=1;d3d9.maxFrameLatency=1"
+    else
+        export DXVK_CONFIG="dxgi.maxFrameLatency=1;d3d9.maxFrameLatency=1"
+    fi
+    export VKD3D_SWAPCHAIN_LATENCY_FRAMES="${VKD3D_SWAPCHAIN_LATENCY_FRAMES:-1}"
+fi
+
+exec "$@"

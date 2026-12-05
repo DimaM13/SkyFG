@@ -1,0 +1,17 @@
+FROM archlinux:latest
+
+RUN pacman -Syu --noconfirm && \
+    pacman -S --noconfirm base-devel cmake ninja clang python && \
+    pacman -Scc --noconfirm
+
+WORKDIR /src
+COPY . /src
+
+RUN cmake -S /src -B /src/build -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_C_COMPILER=clang \
+        -DCMAKE_CXX_COMPILER=clang++ \
+        -DSKYFG_BUILD_TESTS=OFF && \
+    cmake --build /src/build
+
+CMD ["ls", "-lh", "/src/build/libVkLayer_skyfg.so", "/src/build/VkLayer_skyfg.json"]

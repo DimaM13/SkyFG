@@ -1,0 +1,95 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uFlow;
+layout(set = 0, binding = 1) uniform sampler2D uFeat;
+layout(std430, set = 0, binding = 2) buffer MetaBuf {
+    vec4 cam;
+};
+
+layout(push_constant) uniform PC {
+    int sizeX;
+    int sizeY;
+    int dir;
+    int pad;
+    float toL0ScaleX;
+    float toL0ScaleY;
+} pc;
+
+shared vec2 shV[64];
+shared float shW[64];
+shared float shScore[64];
+
+float sampleY(vec2 px, vec2 invSz) {
+    return texture(uFeat, (px + 0.5) * invSz).r;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationIndex;
+    int gx = int(gl_LocalInvocationID.x);
+    int gy = int(gl_LocalInvocationID.y);
+    vec2 fSize = vec2(float(pc.sizeX), float(pc.sizeY));
+    vec2 invSz = 1.0 / fSize;
+
+    float xLo = max(1.0, fSize.x * 0.10);
+    float xHi = max(xLo, (fSize.x - 1.0) - xLo);
+    float yLo = max(1.0, fSize.y * 0.10);
+    float yHi = max(yLo, (fSize.y - 1.0) - yLo);
+    vec2 sp = vec2(mix(xLo, xHi, float(gx) / 7.0), mix(yLo, yHi, float(gy) / 7.0));
+
+    vec2 fv = texture(uFlow, (sp + 0.5) * invSz).xy;
+    float sAx = 0.0;
+    float sAy = 0.0;
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            vec2 q = sp + vec2(float(dx), float(dy));
+            sAx += abs(sampleY(q + vec2(1.0, 0.0), invSz) - sampleY(q - vec2(1.0, 0.0), invSz));
+            sAy += abs(sampleY(q + vec2(0.0, 1.0), invSz) - sampleY(q - vec2(0.0, 1.0), invSz));
+        }
+    }
+    float corner2d = min(sAx, sAy) * (1.0 / 9.0);
+    float w = (corner2d > 0.012) ? min(corner2d * 20.0, 4.0) : 0.0;
+
+    shV[tid] = fv;
+    shW[tid] = w;
+    barrier();
+
+    float wTotal = 0.0;
+    for (int i = 0; i < 64; i++) wTotal += shW[i];
+    bool useAll = (wTotal < 0.5);
+
+    float myW = useAll ? 1.0 : shW[tid];
+    float score = 1e9;
+    if (myW > 0.0) {
+        vec2 vi = shV[tid];
+        float dSum = 0.0;
+        for (int j = 0; j < 64; j++) {
+            float wj = useAll ? 1.0 : shW[j];
+            if (wj > 0.0) {
+                vec2 dv = vi - shV[j];
+                dSum += wj * sqrt(dot(dv, dv) + 1e-6);
+            }
+        }
+        score = dSum;
+    }
+    shScore[tid] = score;
+    barrier();
+
+    if (tid == 0u) {
+        int bestIdx = 0;
+        float bestSc = shScore[0];
+        for (int i = 1; i < 64; i++) {
+            if (shScore[i] < bestSc) {
+                bestSc = shScore[i];
+                bestIdx = i;
+            }
+        }
+        vec2 camL0 = shV[bestIdx] * vec2(pc.toL0ScaleX, pc.toL0ScaleY);
+        if (pc.dir == 0) {
+            cam.xy = camL0;
+        } else {
+            cam.zw = camL0;
+        }
+    }
+}

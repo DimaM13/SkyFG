@@ -1,0 +1,132 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uTFlowRaw;
+layout(set = 0, binding = 1) uniform sampler2D uTMaskRaw;
+layout(set = 0, binding = 2) uniform sampler2D uMacroF;
+layout(set = 0, binding = 3) uniform sampler2D uMacroW;
+layout(set = 0, binding = 4) uniform sampler2D uStaticTex;
+layout(std430, set = 0, binding = 5) readonly buffer MetaBuf {
+    vec4 cam;
+};
+layout(set = 0, binding = 6, rgba16f) uniform writeonly image2D uTFlowFill;
+layout(set = 0, binding = 7, rgba8) uniform writeonly image2D uTMaskFill;
+
+layout(push_constant) uniform PC {
+    int sizeX;
+    int sizeY;
+    float t;
+    float pad;
+} pc;
+
+// 4-tap sub-texel smooth upsample of macroFlow (C2 cloud-smooth, zero coarse grid blocks)
+vec4 sampleMacroSmooth(vec2 uv, vec4 camFlow) {
+    vec2 d = 0.40 / vec2(textureSize(uMacroF, 0));
+    vec4 mf = 0.25 * (
+        texture(uMacroF, uv + vec2(-d.x, -d.y)) +
+        texture(uMacroF, uv + vec2( d.x, -d.y)) +
+        texture(uMacroF, uv + vec2(-d.x,  d.y)) +
+        texture(uMacroF, uv + vec2( d.x,  d.y))
+    );
+    float mw = 0.25 * (
+        texture(uMacroW, uv + vec2(-d.x, -d.y)).r +
+        texture(uMacroW, uv + vec2( d.x, -d.y)).r +
+        texture(uMacroW, uv + vec2(-d.x,  d.y)).r +
+        texture(uMacroW, uv + vec2( d.x,  d.y)).r
+    );
+    return (mw > 1e-4) ? (mf / mw) : camFlow;
+}
+
+void main() {
+    ivec2 ip = ivec2(gl_GlobalInvocationID.xy);
+    if (ip.x >= pc.sizeX || ip.y >= pc.sizeY) return;
+
+    float smHere = texelFetch(uStaticTex, ip, 0).r;
+    if (smHere > 0.45) {
+        imageStore(uTFlowFill, ip, vec4(0.0));
+        imageStore(uTMaskFill, ip, vec4(1.0, 1.0, 0.0, smHere));
+        return;
+    }
+
+    vec2 fSize = vec2(float(pc.sizeX), float(pc.sizeY));
+    vec2 invSz = 1.0 / fSize;
+    vec2 uv = (vec2(ip) + 0.5) * invSz;
+
+    // Circular binomial regional broken_cell density (smooth isotropic envelope, zero square box)
+    float regBroken = 0.0;
+    for (int dy = -1; dy <= 1; dy++) {
+        float wy = (dy == 0) ? 2.0 : 1.0;
+        for (int dx = -1; dx <= 1; dx++) {
+            float wx = (dx == 0) ? 2.0 : 1.0;
+            regBroken += (wx * wy) * texture(uTMaskRaw, uv + vec2(float(dx) * 2.0, float(dy) * 2.0) * invSz).w;
+        }
+    }
+    regBroken *= (1.0 / 16.0);
+    float badRegional = clamp((regBroken - 0.22) / 0.32, 0.0, 1.0);
+
+    vec4 f = texelFetch(uTFlowRaw, ip, 0);
+    vec4 m = texelFetch(uTMaskRaw, ip, 0);
+    bool valid = (max(m.x, m.y) > 0.02);
+
+    float trust0 = m.x;
+    float trust1 = m.y;
+    float chaos = clamp(max(m.z, badRegional), 0.0, 1.0);
+
+    if (!valid) {
+        // Circular Euclidean disk (r^2 <= 5) smoothly blended into C2 macroFlow -> ZERO 90-deg square corners
+        vec4 camFlow = vec4(-pc.t * cam.xy, -(1.0 - pc.t) * cam.zw);
+        vec4 macroFlow = sampleMacroSmooth(uv, camFlow);
+
+        float wSum = 0.0;
+        vec4 aF = vec4(0.0);
+        float aT0 = 0.0;
+        float aT1 = 0.0;
+        float aCh = 0.0;
+        float invT = 1.0 / max(pc.t, 1e-3);
+
+        for (int dy = -2; dy <= 2; dy++) {
+            int ny = ip.y + dy;
+            if (ny < 0 || ny >= pc.sizeY) continue;
+            for (int dx = -2; dx <= 2; dx++) {
+                int r2 = dx * dx + dy * dy;
+                if (r2 == 0 || r2 > 5) continue;
+                int nx = ip.x + dx;
+                if (nx < 0 || nx >= pc.sizeX) continue;
+                vec4 nm = texelFetch(uTMaskRaw, ivec2(nx, ny), 0);
+                if (max(nm.x, nm.y) <= 0.02) continue;
+                vec4 nf = texelFetch(uTFlowRaw, ivec2(nx, ny), 0);
+                float dist = sqrt(float(r2));
+                float rFade = clamp((2.45 - dist) / 0.85, 0.0, 1.0);
+                vec2 vEst = -nf.xy * invT;
+                float bgDist = length(vEst - cam.xy);
+                float wt = rFade * exp(-bgDist / 3.0 - 0.55 * dist);
+                aF += wt * nf;
+                aT0 += wt * nm.x;
+                aT1 += wt * nm.y;
+                aCh += wt * nm.z;
+                wSum += wt;
+            }
+        }
+
+        float locW = smoothstep(0.0, 0.45, wSum);
+        vec4 locF = macroFlow;
+        float locT0 = 0.85;
+        float locT1 = 0.85;
+        float locCh = max(chaos, 0.72);
+        if (wSum > 1e-5) {
+            float invW = 1.0 / wSum;
+            locF = aF * invW;
+            locT0 = aT0 * invW;
+            locT1 = aT1 * invW;
+            locCh = min(1.0, max(chaos, (aCh * invW) + 0.15));
+        }
+        f = mix(macroFlow, locF, locW);
+        trust0 = mix(0.85, locT0, locW);
+        trust1 = mix(0.85, locT1, locW);
+        chaos = mix(max(chaos, 0.72), locCh, locW);
+    }
+
+    imageStore(uTFlowFill, ip, f);
+    imageStore(uTMaskFill, ip, vec4(clamp(trust0, 0.0, 1.0), clamp(trust1, 0.0, 1.0), clamp(chaos, 0.0, 1.0), smHere));
+}

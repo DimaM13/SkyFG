@@ -1,0 +1,33 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uSrc;
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D uDst;
+
+layout(push_constant) uniform PC {
+    int sizeX;
+    int sizeY;
+} pc;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= pc.sizeX || p.y >= pc.sizeY) return;
+
+    vec2 invSz = 1.0 / vec2(float(pc.sizeX), float(pc.sizeY));
+    vec2 uv = (vec2(p) + 0.5) * invSz;
+    vec4 c = texture(uSrc, uv);
+    float s = 0.0;
+    float s2 = 0.0;
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            float v = texture(uSrc, uv + vec2(float(dx) * 1.5, float(dy) * 1.5) * invSz).r;
+            s += v;
+            s2 += v * v;
+        }
+    }
+    float mean = s * (1.0 / 9.0);
+    float sd = sqrt(max(s2 * (1.0 / 9.0) - mean * mean, 0.0));
+    float yNorm = clamp(0.5 + 0.22 * (c.r - mean) / (sd + 0.02), 0.0, 1.0);
+    imageStore(uDst, p, vec4(c.r, yNorm, c.b, c.a));
+}

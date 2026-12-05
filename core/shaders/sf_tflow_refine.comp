@@ -1,0 +1,86 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uTFlowMid;
+layout(set = 0, binding = 1) uniform sampler2D uTMaskClean;
+layout(set = 0, binding = 2) uniform sampler2D uFeat0;
+layout(set = 0, binding = 3) uniform sampler2D uFeat1;
+layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D uTFlowClean;
+
+layout(push_constant) uniform PC {
+    int sizeX;
+    int sizeY;
+    float t;
+    float pad;
+} pc;
+
+const vec4 W_FEAT = vec4(0.32, 0.48, 0.10, 0.10);
+
+float sampleI(sampler2D tex, vec2 px, vec2 invSz) {
+    vec2 rg = texture(tex, (px + 0.5) * invSz).rg;
+    return 0.45 * rg.r + 0.55 * rg.g;
+}
+
+float symCost5(vec2 p, vec4 tf, vec2 invSz) {
+    vec2 p0 = p + tf.xy;
+    vec2 p1 = p + tf.zw;
+    float c = 2.0 * dot(abs(texture(uFeat0, (p0 + 0.5) * invSz) - texture(uFeat1, (p1 + 0.5) * invSz)), W_FEAT);
+    c += dot(abs(texture(uFeat0, (p0 + vec2(-1.0, 0.0) + 0.5) * invSz) - texture(uFeat1, (p1 + vec2(-1.0, 0.0) + 0.5) * invSz)), W_FEAT);
+    c += dot(abs(texture(uFeat0, (p0 + vec2( 1.0, 0.0) + 0.5) * invSz) - texture(uFeat1, (p1 + vec2( 1.0, 0.0) + 0.5) * invSz)), W_FEAT);
+    c += dot(abs(texture(uFeat0, (p0 + vec2(0.0, -1.0) + 0.5) * invSz) - texture(uFeat1, (p1 + vec2(0.0, -1.0) + 0.5) * invSz)), W_FEAT);
+    c += dot(abs(texture(uFeat0, (p0 + vec2(0.0,  1.0) + 0.5) * invSz) - texture(uFeat1, (p1 + vec2(0.0,  1.0) + 0.5) * invSz)), W_FEAT);
+    return c * (1.0 / 6.0);
+}
+
+void main() {
+    ivec2 ip = ivec2(gl_GlobalInvocationID.xy);
+    if (ip.x >= pc.sizeX || ip.y >= pc.sizeY) return;
+
+    vec4 tf = texelFetch(uTFlowMid, ip, 0);
+    vec4 tm = texelFetch(uTMaskClean, ip, 0);
+
+    // Direct time-t symmetric sub-pixel refinement ONLY on clean dual-visible non-static pixels
+    if (tm.w > 0.45 || min(tm.x, tm.y) <= 0.35 || tm.z >= 0.45) {
+        imageStore(uTFlowClean, ip, tf);
+        return;
+    }
+
+    vec2 p = vec2(ip);
+    vec2 invSz = 1.0 / vec2(float(pc.sizeX), float(pc.sizeY));
+    const vec2 OFF5[5] = vec2[5](vec2(0.0, 0.0), vec2(-1.0, 0.0), vec2(1.0, 0.0), vec2(0.0, -1.0), vec2(0.0, 1.0));
+
+    float hxx = 0.025;
+    float hyy = 0.025;
+    float hxy = 0.0;
+    float bx = 0.0;
+    float by = 0.0;
+
+    for (int i = 0; i < 5; i++) {
+        vec2 o = OFF5[i];
+        vec2 u0 = p + tf.xy + o;
+        vec2 u1 = p + tf.zw + o;
+        float g0x = 0.5 * (sampleI(uFeat0, u0 + vec2(1.0, 0.0), invSz) - sampleI(uFeat0, u0 - vec2(1.0, 0.0), invSz));
+        float g0y = 0.5 * (sampleI(uFeat0, u0 + vec2(0.0, 1.0), invSz) - sampleI(uFeat0, u0 - vec2(0.0, 1.0), invSz));
+        float g1x = 0.5 * (sampleI(uFeat1, u1 + vec2(1.0, 0.0), invSz) - sampleI(uFeat1, u1 - vec2(1.0, 0.0), invSz));
+        float g1y = 0.5 * (sampleI(uFeat1, u1 + vec2(0.0, 1.0), invSz) - sampleI(uFeat1, u1 - vec2(0.0, 1.0), invSz));
+        float ix = 0.5 * (g0x + g1x);
+        float iy = 0.5 * (g0y + g1y);
+        float it = sampleI(uFeat1, u1, invSz) - sampleI(uFeat0, u0, invSz);
+        hxx += ix * ix;
+        hyy += iy * iy;
+        hxy += ix * iy;
+        bx += ix * it;
+        by += iy * it;
+    }
+
+    float invDet = 1.0 / max(hxx * hyy - hxy * hxy, 1e-6);
+    vec2 dv = vec2(-(hyy * bx - hxy * by), -(-hxy * bx + hxx * by)) * invDet;
+    float dLen = sqrt(dot(dv, dv) + 1e-8);
+    dv *= min(1.0, 0.85 / dLen);
+
+    vec4 cand = vec4(tf.xy - pc.t * dv, tf.zw + (1.0 - pc.t) * dv);
+    float cOld = symCost5(p, tf, invSz);
+    float cNew = symCost5(p, cand, invSz);
+    imageStore(uTFlowClean, ip, (cNew + 0.002 < cOld) ? cand : tf);
+}

@@ -1,0 +1,129 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uFeat0;
+layout(set = 0, binding = 1) uniform sampler2D uFeat1;
+layout(set = 0, binding = 2) uniform sampler2D uFlowF;
+layout(set = 0, binding = 3) uniform sampler2D uFlowB;
+layout(std430, set = 0, binding = 4) readonly buffer MetaBuf {
+    vec4 cam;
+};
+layout(set = 0, binding = 5, rgba16f) uniform writeonly image2D uPairRawF;
+layout(set = 0, binding = 6, rgba16f) uniform writeonly image2D uPairRawB;
+layout(set = 0, binding = 7, rgba8) uniform writeonly image2D uStaticImg;
+
+layout(push_constant) uniform PC {
+    int sizeX;
+    int sizeY;
+} pc;
+
+const vec4 W_FEAT = vec4(0.32, 0.48, 0.10, 0.10);
+
+float patch5(vec2 p, vec2 v, vec2 invSz) {
+    vec2 q = p + v;
+    float c = 2.0 * dot(abs(texture(uFeat0, (p + 0.5) * invSz) - texture(uFeat1, (q + 0.5) * invSz)), W_FEAT);
+    c += dot(abs(texture(uFeat0, (p + vec2(-1.0, 0.0) + 0.5) * invSz) - texture(uFeat1, (q + vec2(-1.0, 0.0) + 0.5) * invSz)), W_FEAT);
+    c += dot(abs(texture(uFeat0, (p + vec2( 1.0, 0.0) + 0.5) * invSz) - texture(uFeat1, (q + vec2( 1.0, 0.0) + 0.5) * invSz)), W_FEAT);
+    c += dot(abs(texture(uFeat0, (p + vec2(0.0, -1.0) + 0.5) * invSz) - texture(uFeat1, (q + vec2(0.0, -1.0) + 0.5) * invSz)), W_FEAT);
+    c += dot(abs(texture(uFeat0, (p + vec2(0.0,  1.0) + 0.5) * invSz) - texture(uFeat1, (q + vec2(0.0,  1.0) + 0.5) * invSz)), W_FEAT);
+    return c * (1.0 / 6.0);
+}
+
+float localStd(sampler2D tex, vec2 p, vec2 invSz) {
+    float s = 0.0;
+    float s2 = 0.0;
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            float v = texture(tex, (p + vec2(float(dx) * 1.5, float(dy) * 1.5) + 0.5) * invSz).r;
+            s += v;
+            s2 += v * v;
+        }
+    }
+    float m = s * (1.0 / 9.0);
+    return sqrt(max(s2 * (1.0 / 9.0) - m * m, 0.0));
+}
+
+void main() {
+    ivec2 ip = ivec2(gl_GlobalInvocationID.xy);
+    if (ip.x >= pc.sizeX || ip.y >= pc.sizeY) return;
+
+    vec2 p = vec2(ip);
+    vec2 fSize = vec2(float(pc.sizeX), float(pc.sizeY));
+    vec2 invSz = 1.0 / fSize;
+    vec2 cam01 = cam.xy;
+    vec2 cam10 = cam.zw;
+
+    vec4 ff = texelFetch(uFlowF, ip, 0);
+    vec4 fb = texelFetch(uFlowB, ip, 0);
+    vec2 f01 = ff.xy;
+    float p01 = ff.z;
+    vec2 f10 = fb.xy;
+    float p10 = fb.z;
+
+    vec2 d0 = p + f01;
+    bool oob0 = (d0.x < 0.0 || d0.x > fSize.x - 1.0 || d0.y < 0.0 || d0.y > fSize.y - 1.0);
+    vec2 c0p = p + cam01;
+    bool camOob0 = (c0p.x < 0.0 || c0p.x > fSize.x - 1.0 || c0p.y < 0.0 || c0p.y > fSize.y - 1.0);
+    vec2 f10AtD0 = texture(uFlowB, (d0 + 0.5) * invSz).xy;
+    float fbDist0 = length(f01 + f10AtD0);
+    float mag0 = length(f01);
+    float fbNorm0 = fbDist0 / (0.12 * mag0 + 1.1);
+    float occ0 = clamp(
+        0.72 * clamp((fbNorm0 - 0.50) / 1.10, 0.0, 1.0) +
+        0.28 * clamp((p01 - 0.045) / 0.13, 0.0, 1.0),
+        0.0, 1.0
+    );
+    if (oob0 || (camOob0 && p01 > 0.03)) occ0 = 1.0;
+
+    vec2 d1 = p + f10;
+    bool oob1 = (d1.x < 0.0 || d1.x > fSize.x - 1.0 || d1.y < 0.0 || d1.y > fSize.y - 1.0);
+    vec2 c1p = p + cam10;
+    bool camOob1 = (c1p.x < 0.0 || c1p.x > fSize.x - 1.0 || c1p.y < 0.0 || c1p.y > fSize.y - 1.0);
+    vec2 f01AtD1 = texture(uFlowF, (d1 + 0.5) * invSz).xy;
+    float fbDist1 = length(f10 + f01AtD1);
+    float mag1 = length(f10);
+    float fbNorm1 = fbDist1 / (0.12 * mag1 + 1.1);
+    float occ1 = clamp(
+        0.72 * clamp((fbNorm1 - 0.50) / 1.10, 0.0, 1.0) +
+        0.28 * clamp((p10 - 0.045) / 0.13, 0.0, 1.0),
+        0.0, 1.0
+    );
+    if (oob1 || (camOob1 && p10 > 0.03)) occ1 = 1.0;
+
+    float pZero = patch5(p, vec2(0.0), invSz);
+    float pCam = patch5(p, cam01, invSz);
+    float stillPatch = clamp((0.022 - pZero) / 0.016, 0.0, 1.0);
+    float beatsCam = clamp((pCam - pZero - 0.035) / 0.045, 0.0, 1.0);
+    float sd0 = localStd(uFeat0, p, invSz);
+    float sd1 = localStd(uFeat1, p, invSz);
+    float sdMin = min(sd0, sd1);
+    float textured = clamp((sdMin - 0.035) / 0.055, 0.0, 1.0);
+    float bgMotion = max(
+        max(length(texture(uFlowF, (p + vec2(-3.0, 0.0) + 0.5) * invSz).xy),
+            length(texture(uFlowF, (p + vec2( 3.0, 0.0) + 0.5) * invSz).xy)),
+        max(length(texture(uFlowF, (p + vec2(0.0, -3.0) + 0.5) * invSz).xy),
+            length(texture(uFlowF, (p + vec2(0.0,  3.0) + 0.5) * invSz).xy))
+    );
+    float movingSurround = clamp((max(bgMotion, length(cam01)) - 1.0) / 1.8, 0.0, 1.0);
+    float staticMask = stillPatch * beatsCam * textured * movingSurround;
+
+    float y0c = texelFetch(uFeat0, ip, 0).r;
+    float y1c = texelFetch(uFeat1, ip, 0).r;
+    if (y0c < 0.025 && y1c < 0.025 && sd0 < 0.006 && sd1 < 0.006) {
+        staticMask = 1.0;
+    }
+
+    if (staticMask > 0.45) {
+        f01 = vec2(0.0);
+        f10 = vec2(0.0);
+        occ0 = 0.0;
+        occ1 = 0.0;
+    }
+
+    float bOob0 = (oob0 || camOob0) ? 1.0 : 0.0;
+    float bOob1 = (oob1 || camOob1) ? 1.0 : 0.0;
+    imageStore(uPairRawF, ip, vec4(f01, p01, occ0));
+    imageStore(uPairRawB, ip, vec4(f10, p10, occ1));
+    imageStore(uStaticImg, ip, vec4(staticMask, bOob0, bOob1, 0.0));
+}

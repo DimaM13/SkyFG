@@ -1,0 +1,85 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uRawPair;
+layout(set = 0, binding = 1) uniform sampler2D uStaticTex;
+layout(set = 0, binding = 2) uniform sampler2D uSrcFeat;
+layout(set = 0, binding = 3) uniform sampler2D uDstFeat;
+layout(std430, set = 0, binding = 4) readonly buffer MetaBuf {
+    vec4 cam;
+};
+layout(set = 0, binding = 5, rgba16f) uniform writeonly image2D uCleanPair;
+
+layout(push_constant) uniform PC {
+    int sizeX;
+    int sizeY;
+    int dir;
+    int pad;
+} pc;
+
+const vec4 W_FEAT = vec4(0.32, 0.48, 0.10, 0.10);
+
+float patch5(vec2 p, vec2 v, vec2 invSz) {
+    vec2 q = p + v;
+    float c = 2.0 * dot(abs(texture(uSrcFeat, (p + 0.5) * invSz) - texture(uDstFeat, (q + 0.5) * invSz)), W_FEAT);
+    c += dot(abs(texture(uSrcFeat, (p + vec2(-1.0, 0.0) + 0.5) * invSz) - texture(uDstFeat, (q + vec2(-1.0, 0.0) + 0.5) * invSz)), W_FEAT);
+    c += dot(abs(texture(uSrcFeat, (p + vec2( 1.0, 0.0) + 0.5) * invSz) - texture(uDstFeat, (q + vec2( 1.0, 0.0) + 0.5) * invSz)), W_FEAT);
+    c += dot(abs(texture(uSrcFeat, (p + vec2(0.0, -1.0) + 0.5) * invSz) - texture(uDstFeat, (q + vec2(0.0, -1.0) + 0.5) * invSz)), W_FEAT);
+    c += dot(abs(texture(uSrcFeat, (p + vec2(0.0,  1.0) + 0.5) * invSz) - texture(uDstFeat, (q + vec2(0.0,  1.0) + 0.5) * invSz)), W_FEAT);
+    return c * (1.0 / 6.0);
+}
+
+void main() {
+    ivec2 ip = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz = ivec2(pc.sizeX, pc.sizeY);
+    if (ip.x >= sz.x || ip.y >= sz.y) return;
+
+    vec4 cur = texelFetch(uRawPair, ip, 0);
+    vec4 st = texelFetch(uStaticTex, ip, 0);
+    float smask = st.r;
+    bool isOob = (pc.dir == 0) ? (st.g > 0.5) : (st.b > 0.5);
+    bool need = (isOob || cur.w > 0.68 || (cur.w > 0.58 && cur.z > 0.055)) && (smask <= 0.45);
+
+    if (!need) {
+        imageStore(uCleanPair, ip, cur);
+        return;
+    }
+
+    vec2 camVec = (pc.dir == 0) ? cam.xy : cam.zw;
+    vec2 numV = vec2(0.0);
+    float denW = 0.0;
+
+    const ivec2 RAYS[8] = ivec2[8](
+        ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1),
+        ivec2(1, 1), ivec2(-1, 1), ivec2(1, -1), ivec2(-1, -1)
+    );
+    const int RADII[4] = int[4](2, 4, 8, 16);
+
+    for (int ri = 0; ri < 4; ri++) {
+        int r = RADII[ri];
+        for (int k = 0; k < 8; k++) {
+            ivec2 np = clamp(ip + RAYS[k] * r, ivec2(0), sz - 1);
+            vec4 nst = texelFetch(uStaticTex, np, 0);
+            bool nOob = (pc.dir == 0) ? (nst.g > 0.5) : (nst.b > 0.5);
+            if (nOob || nst.r > 0.45) continue;
+            vec4 npair = texelFetch(uRawPair, np, 0);
+            if (npair.w < 0.35 && npair.z < 0.055) {
+                vec2 dv = npair.xy - camVec;
+                float bgDist = sqrt(dot(dv, dv) + 1e-4);
+                float wt = exp(-bgDist / 2.5 - 0.12 * float(r));
+                numV += wt * npair.xy;
+                denW += wt;
+            }
+        }
+    }
+    vec2 bestV = (denW > 1e-5) ? (numV / denW) : camVec;
+
+    bool accept = isOob || (cur.z > 0.055);
+    if (!accept) {
+        float newPhoto = patch5(vec2(ip), bestV, 1.0 / vec2(sz));
+        accept = (newPhoto <= cur.z + 0.022);
+    }
+
+    imageStore(uCleanPair, ip, vec4(accept ? bestV : cur.xy, cur.z, cur.w));
+}

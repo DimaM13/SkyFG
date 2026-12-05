@@ -1,0 +1,183 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uTex0;
+layout(set = 0, binding = 1) uniform sampler2D uTex1;
+layout(set = 0, binding = 2) uniform sampler2D uTFlow;
+layout(set = 0, binding = 3) uniform sampler2D uTMask;
+layout(set = 0, binding = 4) uniform sampler2D uSceneTex;
+layout(set = 0, binding = 5, rgba16f) uniform writeonly image2D uOutRgba;
+
+layout(push_constant) uniform PC {
+    int outW;
+    int outH;
+    float l0W;
+    float l0H;
+    float t;
+    float hudProtect;  // 0.0 = off, 0.85 = default gaming HUD/crosshair protection, 1.0 = max
+    int compareMode;   // 0 = normal fullscreen, 1 = split screen (Left = original, Right = SkyFG)
+    int isHdr;         // 0 = SDR [0,1], 1 = HDR (preserve >1.0 scRGB range)
+} pc;
+
+vec3 sampleCatmullRom5(sampler2D tex, vec2 px, vec2 invSize) {
+    vec2 tc = floor(px);
+    vec2 f = px - tc;
+    vec2 f2 = f * f;
+    vec2 f3 = f2 * f;
+
+    vec2 w0 = -0.5 * f + f2 - 0.5 * f3;
+    vec2 w1 = 1.0 - 2.5 * f2 + 1.5 * f3;
+    vec2 w2 = 0.5 * f + 2.0 * f2 - 1.5 * f3;
+    vec2 w3 = -0.5 * f2 + 0.5 * f3;
+
+    vec2 w12 = w1 + w2;
+    vec2 off12 = w2 / max(w12, vec2(1e-6));
+
+    vec2 t0 = (tc - 1.0 + 0.5) * invSize;
+    vec2 t12 = (tc + off12 + 0.5) * invSize;
+    vec2 t3 = (tc + 2.0 + 0.5) * invSize;
+
+    vec3 cMid = texture(tex, t12).rgb;
+    vec3 cL = texture(tex, vec2(t0.x, t12.y)).rgb;
+    vec3 cR = texture(tex, vec2(t3.x, t12.y)).rgb;
+    vec3 cU = texture(tex, vec2(t12.x, t0.y)).rgb;
+    vec3 cD = texture(tex, vec2(t12.x, t3.y)).rgb;
+
+    float wm = w12.x * w12.y;
+    float wl = w0.x * w12.y;
+    float wr = w3.x * w12.y;
+    float wu = w12.x * w0.y;
+    float wd = w12.x * w3.y;
+    vec3 res = (cMid * wm + cL * wl + cR * wr + cU * wu + cD * wd) / max(wm + wl + wr + wu + wd, 1e-6);
+
+    vec3 cMin = min(min(cMid, min(cL, cR)), min(cU, cD));
+    vec3 cMax = max(max(cMid, max(cL, cR)), max(cU, cD));
+    return clamp(res, cMin, cMax);
+}
+
+vec3 perceptualScale(vec3 c) {
+    if (pc.isHdr != 0) {
+        vec3 p = max(c, vec3(0.0));
+        return p / (1.0 + p);
+    }
+    return clamp(c, 0.0, 1.0);
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= pc.outW || gid.y >= pc.outH) return;
+
+    // Live split-screen Compare Mode: Left = uninterpolated frame 0, Center = 2px divider, Right = SkyFG
+    if (pc.compareMode != 0) {
+        int midX = pc.outW / 2;
+        if (abs(gid.x - midX) <= 1) {
+            vec3 divCol = (pc.isHdr != 0) ? vec3(0.28) : vec3(0.45);
+            imageStore(uOutRgba, gid, vec4(divCol, 1.0));
+            return;
+        }
+        if (gid.x < midX - 1) {
+            vec4 raw0 = texelFetch(uTex0, gid, 0);
+            imageStore(uOutRgba, gid, vec4(raw0.rgb, 1.0));
+            return;
+        }
+    }
+
+    // Instant zero-ghosting scene-cut / menu-transition snap
+    if (texelFetch(uSceneTex, ivec2(0, 0), 0).r > 0.5) {
+        vec4 c = (pc.t < 0.5) ? texelFetch(uTex0, gid, 0) : texelFetch(uTex1, gid, 0);
+        imageStore(uOutRgba, gid, vec4(c.rgb, 1.0));
+        return;
+    }
+
+    vec2 fullSize = vec2(float(pc.outW), float(pc.outH));
+    vec2 invFull = 1.0 / fullSize;
+    vec2 gp = vec2(gid);
+    vec2 vUv = (gp + 0.5) * invFull;
+    vec2 scale = fullSize / vec2(pc.l0W, pc.l0H);
+
+    // Pure smooth hardware-bilinear flow & mask upsample (ZERO block staircase snapping)
+    vec4 finalF = texture(uTFlow, vUv);
+    vec4 finalM = texture(uTMask, vUv);
+
+    vec2 flow0Px = finalF.xy * scale;
+    vec2 flow1Px = finalF.zw * scale;
+    vec2 u0 = gp + flow0Px;
+    vec2 u1 = gp + flow1Px;
+    vec2 u0c = clamp(u0, vec2(0.0), fullSize - 1.0);
+    vec2 u1c = clamp(u1, vec2(0.0), fullSize - 1.0);
+
+    vec3 rgb0 = sampleCatmullRom5(uTex0, u0c, invFull);
+    vec3 rgb1 = sampleCatmullRom5(uTex1, u1c, invFull);
+
+    bool oob0 = (u0.x < 0.0 || u0.x > fullSize.x - 1.0 || u0.y < 0.0 || u0.y > fullSize.y - 1.0);
+    bool oob1 = (u1.x < 0.0 || u1.x > fullSize.x - 1.0 || u1.y < 0.0 || u1.y > fullSize.y - 1.0);
+
+    float trust0 = oob0 ? 0.0 : finalM.x;
+    float trust1 = oob1 ? 0.0 : finalM.y;
+    float chaos = clamp(finalM.z, 0.0, 1.0);
+    float staticW = clamp(finalM.w, 0.0, 1.0);
+
+    float num0 = (1.0 - pc.t) * max(trust0, 0.0);
+    float num1 = pc.t * max(trust1, 0.0);
+    float denom = num0 + num1;
+    float w1;
+    if (denom > 1e-4) {
+        w1 = num1 / denom;
+    } else if (oob0 && !oob1) {
+        w1 = 1.0;
+    } else if (oob1 && !oob0) {
+        w1 = 0.0;
+    } else {
+        w1 = pc.t;
+    }
+
+    // Smooth one-sided occlusion sharpen ONLY on clean disocclusions (zero ghosting, zero crust)
+    vec3 p0 = perceptualScale(rgb0);
+    vec3 p1 = perceptualScale(rgb1);
+    float cDiff = dot(abs(p0 - p1), vec3(1.0 / 3.0));
+    float asym = abs(trust0 - trust1);
+    float cleanOcc = clamp((cDiff - 0.16) / 0.24, 0.0, 1.0) *
+        clamp((asym - 0.28) / 0.45, 0.0, 1.0) *
+        clamp((0.35 - chaos) / 0.25, 0.0, 1.0);
+    float sharpW1 = (w1 >= 0.5) ? 1.0 : 0.0;
+    float w1Final = mix(w1, sharpW1, 0.50 * cleanOcc);
+
+    // Organic motion-compensated blend (zero crusty median3, smooth high-chaos fallback)
+    float relax = smoothstep(0.35, 0.80, chaos);
+    float w1Organic = mix(w1Final, pc.t, 0.70 * relax);
+    vec3 outRgb = mix(rgb0, rgb1, w1Organic);
+
+    // 1. Macro static lock (HUD panels, minimap, health bars, subtitles, letterbox)
+    float flowMag = max(length(flow0Px), length(flow1Px));
+    if (staticW > 0.01 || (pc.hudProtect > 0.01 && flowMag > 1.25)) {
+        vec3 raw0 = texelFetch(uTex0, gid, 0).rgb;
+        vec3 raw1 = texelFetch(uTex1, gid, 0).rgb;
+        vec3 linRaw = mix(raw0, raw1, pc.t);
+
+        float lockW = clamp((staticW - 0.15) / 0.45, 0.0, 1.0);
+
+        // 2. Pixel-accurate thin HUD / crosshair / text protection at FULL native resolution:
+        // If pixel gid is rock-steady across frames 0 & 1 while underlying motion warps a
+        // strongly different background color across it, preserve the crisp static HUD pixel!
+        if (pc.hudProtect > 0.01 && flowMag > 1.25) {
+            vec3 pr0 = perceptualScale(raw0);
+            vec3 pr1 = perceptualScale(raw1);
+            vec3 pOut = perceptualScale(outRgb);
+            float stillDiff = dot(abs(pr0 - pr1), vec3(1.0 / 3.0));
+            float warpDisagree = dot(abs(pr0 - pOut), vec3(1.0 / 3.0));
+            float microStill = clamp((0.024 - stillDiff) / 0.018, 0.0, 1.0);
+            float microDisagree = clamp((warpDisagree - 0.10) / 0.12, 0.0, 1.0);
+            float motionGate = clamp((flowMag - 1.25) / 2.25, 0.0, 1.0);
+            float microHudLock = microStill * microDisagree * motionGate * clamp(pc.hudProtect, 0.0, 1.0);
+            lockW = max(lockW, microHudLock);
+        }
+
+        outRgb = mix(outRgb, linRaw, lockW);
+    }
+
+    if (pc.isHdr == 0) {
+        outRgb = clamp(outRgb, 0.0, 1.0);
+    }
+    imageStore(uOutRgba, gid, vec4(outRgb, 1.0));
+}

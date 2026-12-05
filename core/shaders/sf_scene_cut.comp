@@ -1,0 +1,122 @@
+#version 450
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uFeat0;
+layout(set = 0, binding = 1) uniform sampler2D uFeat1;
+layout(set = 0, binding = 2) uniform sampler2D uPairF;
+layout(set = 0, binding = 3, rgba8) uniform writeonly image2D uSceneImg;
+
+layout(push_constant) uniform PC {
+    int sizeX;
+    int sizeY;
+} pc;
+
+shared uint shBins[32][32];
+shared float shRaw[32];
+shared float shComp[32];
+shared float shOcc[32];
+shared float shCnt[32];
+shared float shBinDiff[32];
+
+void main() {
+    uint tid = gl_LocalInvocationIndex;
+    for (int b = 0; b < 32; b++) {
+        shBins[tid][b] = 0u;
+    }
+
+    vec2 fSize = vec2(float(pc.sizeX), float(pc.sizeY));
+    vec2 invSz = 1.0 / fSize;
+    float xLo = max(1.0, fSize.x * 0.05);
+    float xHi = max(xLo, fSize.x - 1.0 - xLo);
+    float yLo = max(1.0, fSize.y * 0.05);
+    float yHi = max(yLo, fSize.y - 1.0 - yLo);
+
+    float fx = mix(xLo, xHi, float(tid) / 31.0);
+    float rawSum = 0.0;
+    float compSum = 0.0;
+    float occSum = 0.0;
+    float activeCnt = 0.0;
+
+    for (int r = 0; r < 16; r++) {
+        float fy = mix(yLo, yHi, float(r) / 15.0);
+        vec2 p = vec2(fx, fy);
+        vec2 uv = (p + 0.5) * invSz;
+        vec4 f0 = texture(uFeat0, uv);
+        vec4 f1 = texture(uFeat1, uv);
+        if (f0.r < 0.025 && f1.r < 0.025) continue;
+
+        vec4 pf = texture(uPairF, uv);
+        vec4 f1w = texture(uFeat1, (p + pf.xy + 0.5) * invSz);
+
+        rawSum += abs(f0.r - f1.r) + 0.5 * (abs(f0.b - f1.b) + abs(f0.a - f1.a));
+        compSum += abs(f0.r - f1w.r) + 0.5 * (abs(f0.b - f1w.b) + abs(f0.a - f1w.a));
+        if (pf.w > 0.60) occSum += 1.0;
+        activeCnt += 1.0;
+
+        int by0 = clamp(int(f0.r * 16.0), 0, 15);
+        int by1 = clamp(int(f1.r * 16.0), 0, 15);
+        int bcb0 = 16 + clamp(int(f0.b * 8.0), 0, 7);
+        int bcb1 = 16 + clamp(int(f1.b * 8.0), 0, 7);
+        int bcr0 = 24 + clamp(int(f0.a * 8.0), 0, 7);
+        int bcr1 = 24 + clamp(int(f1.a * 8.0), 0, 7);
+
+        shBins[tid][by0] += 0x10000u;
+        shBins[tid][by1] += 1u;
+        shBins[tid][bcb0] += 0x10000u;
+        shBins[tid][bcb1] += 1u;
+        shBins[tid][bcr0] += 0x10000u;
+        shBins[tid][bcr1] += 1u;
+    }
+    shRaw[tid] = rawSum;
+    shComp[tid] = compSum;
+    shOcc[tid] = occSum;
+    shCnt[tid] = activeCnt;
+    barrier();
+
+    uint h0 = 0u;
+    uint h1 = 0u;
+    for (int c = 0; c < 32; c++) {
+        uint pk = shBins[c][tid];
+        h0 += (pk >> 16u);
+        h1 += (pk & 0xFFFFu);
+    }
+    shBinDiff[tid] = abs(float(h0) - float(h1));
+    barrier();
+
+    if (tid == 0u) {
+        float totRaw = 0.0;
+        float totComp = 0.0;
+        float totOcc = 0.0;
+        float totCnt = 0.0;
+        for (int i = 0; i < 32; i++) {
+            totRaw += shRaw[i];
+            totComp += shComp[i];
+            totOcc += shOcc[i];
+            totCnt += shCnt[i];
+        }
+        float nSamples = max(totCnt, 1.0);
+        float diffY = 0.0;
+        for (int i = 0; i < 16; i++) diffY += shBinDiff[i];
+        float diffC = 0.0;
+        for (int i = 16; i < 32; i++) diffC += shBinDiff[i];
+
+        float histY = 0.5 * diffY / nSamples;
+        float histC = 0.25 * diffC / nSamples;
+        float histYcc = 0.65 * histY + 0.35 * histC;
+        float innerComp = totComp / nSamples;
+        float innerOcc = totOcc / nSamples;
+
+        bool isCut = (totCnt >= 16.0) && (
+            (innerOcc > 0.58 && innerComp > 0.052) ||
+            (innerComp > 0.075 && histYcc > 0.24 && innerOcc > 0.35) ||
+            (histYcc > 0.48 && innerComp > 0.055 && innerOcc > 0.25)
+        );
+
+        imageStore(
+            uSceneImg,
+            ivec2(0, 0),
+            vec4(isCut ? 1.0 : 0.0, clamp(innerComp * 4.0, 0.0, 1.0), clamp(histYcc, 0.0, 1.0), clamp(innerOcc, 0.0, 1.0))
+        );
+    }
+}

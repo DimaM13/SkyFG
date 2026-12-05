@@ -1,0 +1,23 @@
+# Changelog
+
+All notable changes to **SkyFG** are documented in this file.
+Versioning follows [Semantic Versioning](https://semver.org/).
+
+## [1.0.0] - 2026-12-05
+
+Initial release of **SkyFG** — native Vulkan 1.2 Frame Generation Layer for Steam Deck, SteamOS, and Linux gaming built on **SkyFrame Fluid Cinema**.
+
+### Added
+- **Zero-Copy RGBA/HDR SkyFrame Compute Core (`core/`)**:
+  - 18 Vulkan 1.2 GLSL 450 compute shaders (`sf_feat_raw_rgba.comp`, `sf_synth_rgba.comp`, and 16 core Fluid Cinema shaders), validated with `spirv-val`.
+  - Native `RGBA8/BGRA8`, lossless FP16-linear `*_SRGB`, `HDR10 PQ`, and `scRGB RGBA16F` support (preserves HDR specular highlights `> 1.0`).
+  - Full-resolution **Gaming HUD & Crosshair Protection** guard + **Live Split-Screen Compare Mode** directly in GPU compute.
+  - Hot-reloading `ConfigStore` (250 ms mtime poll + atomic status snapshot for Decky UI) and `FramePacer` (3-frame warm-up gate, >250 ms discontinuity snap, Fixed `2x–4x`, Adaptive Target FPS with hysteresis).
+- **Implicit Vulkan WSI Layer (`layer/`)**:
+  - Spec-compliant Khronos Vulkan implicit layer (`VK_LAYER_SKYFG_framegen`, `ENABLE_SKYFG=1`), running directly on the game's `VkDevice` with zero cross-device copies.
+  - Safe swapchain expansion (`minImageCount + 3`), bounded `vkAcquireNextImageKHR` (zero deadlock on resize/Alt-Tab), and paced generated + real presentation.
+- **SteamOS Integration & Decky Loader Plugin (`launcher/`, `decky-plugin/`, `scripts/`)**:
+  - `skyfg-run` managed launch wrapper with Gamescope WSI isolation (`DISABLE_GAMESCOPE_WSI=1`), competing-layer suppression, per-SteamAppId profiles, and DXVK/VKD3D anti-lag defaults.
+  - `install-steamos.sh`, `uninstall-steamos.sh`, `build-steamos.sh`, `Dockerfile.steamos`, and Decky Loader Quick Access UI (`main.py` + `src/index.tsx`).
+- **Native Vulkan GPU Verification Suite (`tests/test_skyfg_gpu.cpp`)**:
+  - Automated tests for `ConfigStore`, `FramePacer`, Vulkan Layer ABI, `1280×800` SDR midpoint + crosshair lock + split-screen compare + throughput benchmark, `1920×1080` Linear FP16 HDR specular preservation, and scene-cut snap.
