@@ -1,5 +1,6 @@
 #include "skyfg_engine.h"
 #include "skyfg_shaders_spv.h"
+#include "skyfg_synth_rgba8_spv.h"
 
 #include <algorithm>
 #include <cmath>
@@ -354,7 +355,7 @@ bool SkyFgEngine::init(
     const EngineConfig& cfg,
     std::string& errOut) {
     cleanup();
-    if (physDev == VK_NULL_HANDLE || device == VK_NULL_HANDLE || cfg.width < 64 || cfg.height < 64) {
+    if (physDev == VK_NULL_HANDLE || device == VK_NULL_HANDLE || cfg.width < 8 || cfg.height < 8) {
         errOut = "Invalid SkyFgEngine init arguments";
         return false;
     }
@@ -415,15 +416,15 @@ bool SkyFgEngine::init(
         return false;
     }
 
-    // Descriptor pool sized comfortably for 1 estimate + up to 3 synthesized frames per batch
+    // Descriptor pool sized comfortably for 1 estimate + up to 32 synthesized frames per batch
     VkDescriptorPoolSize poolSizes[3] = {
-        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1024 },
-        { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 512 },
-        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 256 },
+        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4096 },
+        { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2048 },
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1024 },
     };
     VkDescriptorPoolCreateInfo dpci{};
     dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    dpci.maxSets = 256;
+    dpci.maxSets = 1024;
     dpci.poolSizeCount = 3;
     dpci.pPoolSizes = poolSizes;
     if (vk_.createDescriptorPool(device_, &dpci, nullptr, &descPool_) != VK_SUCCESS) {
@@ -454,7 +455,8 @@ bool SkyFgEngine::init(
         !createPipe(skyfg_spv::sf_tflow_clean, skyfg_spv::sf_tflow_clean_size, { S, S, S, S, S, B, I, I }, sizeof(PcSizeT), pipeTFlowClean_) ||
         !createPipe(skyfg_spv::sf_tflow_polish, skyfg_spv::sf_tflow_polish_size, { S, S, I }, sizeof(PcSize2), pipeTFlowPolish_) ||
         !createPipe(skyfg_spv::sf_tflow_refine, skyfg_spv::sf_tflow_refine_size, { S, S, S, S, I }, sizeof(PcSizeT), pipeTFlowRefine_) ||
-        !createPipe(skyfg_spv::sf_synth_rgba, skyfg_spv::sf_synth_rgba_size, { S, S, S, S, S, I }, sizeof(PcSynthRgba), pipeSynthRgba_)) {
+        !createPipe(skyfg_spv::sf_synth_rgba, skyfg_spv::sf_synth_rgba_size, { S, S, S, S, S, I }, sizeof(PcSynthRgba), pipeSynthRgba_) ||
+        !createPipe(skyfg_spv::sf_synth_rgba8, skyfg_spv::sf_synth_rgba8_size, { S, S, S, S, S, I }, sizeof(PcSynthRgba), pipeSynthRgba8_)) {
         errOut = "Failed to create one or more SkyFG compute pipelines";
         cleanup();
         return false;
@@ -572,6 +574,7 @@ void SkyFgEngine::cleanup() {
     destroyPipe(pipeTFlowPolish_);
     destroyPipe(pipeTFlowRefine_);
     destroyPipe(pipeSynthRgba_);
+    destroyPipe(pipeSynthRgba8_);
 
     if (linearSampler_ != VK_NULL_HANDLE) vk_.destroySampler(device_, linearSampler_, nullptr);
     if (nearestSampler_ != VK_NULL_HANDLE) vk_.destroySampler(device_, nearestSampler_, nullptr);
@@ -920,7 +923,8 @@ void SkyFgEngine::recordSynthesize(
     float phase,
     float hudProtect,
     bool compareMode,
-    VkImageView outView) {
+    VkImageView outView,
+    bool outIsRgba8) {
     const VkDescriptorType S = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     const VkDescriptorType I = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
     const VkDescriptorType B = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -1144,7 +1148,8 @@ void SkyFgEngine::recordSynthesize(
 
     // Stage 6: Zero-Copy Native-Resolution RGBA / HDR Catmull-Rom Synthesis + Gaming HUD/Crosshair Lock
     {
-        VkDescriptorSet set = allocAndUpdateSet(pipeSynthRgba_, { S, S, S, S, S, I }, {
+        const ComputePipe& synthPipe = outIsRgba8 ? pipeSynthRgba8_ : pipeSynthRgba_;
+        VkDescriptorSet set = allocAndUpdateSet(synthPipe, { S, S, S, S, S, I }, {
             { linearSampler_, prevRgbaView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
             { linearSampler_, currRgbaView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
             { linearSampler_, tFlowClean_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
@@ -1160,9 +1165,9 @@ void SkyFgEngine::recordSynthesize(
             compareMode ? 1 : 0,
             cfg_.isHdr ? 1 : 0
         };
-        vk_.cmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeSynthRgba_.pipeline);
-        vk_.cmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeSynthRgba_.pipeLayout, 0, 1, &set, 0, nullptr);
-        vk_.cmdPushConstants(cmd, pipeSynthRgba_.pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PcSynthRgba), &pc);
+        vk_.cmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, synthPipe.pipeline);
+        vk_.cmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, synthPipe.pipeLayout, 0, 1, &set, 0, nullptr);
+        vk_.cmdPushConstants(cmd, synthPipe.pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PcSynthRgba), &pc);
         vk_.cmdDispatch(cmd, divUp(cfg_.width, 16), divUp(cfg_.height, 16), 1);
     }
 }

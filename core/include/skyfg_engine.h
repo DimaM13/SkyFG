@@ -97,7 +97,7 @@ public:
     // Estimate bidirectional optical flow, scene cut, and 8-ray occlusion inpainting between `prevSlot` and `currSlot`.
     void recordEstimatePair(VkCommandBuffer cmd, int prevSlot, int currSlot);
 
-    // Synthesize intermediate frame at `phase` in (0, 1) into `outView` (RGBA16F image in GENERAL layout).
+    // Synthesize intermediate frame at `phase` in (0, 1) into `outView` (RGBA16F or RGBA8 image in GENERAL layout).
     void recordSynthesize(
         VkCommandBuffer cmd,
         VkImageView prevRgbaView,
@@ -107,7 +107,8 @@ public:
         float phase,
         float hudProtect,
         bool compareMode,
-        VkImageView outView);
+        VkImageView outView,
+        bool outIsRgba8 = false);
 
     const EngineConfig& config() const { return cfg_; }
     int l0Width() const { return pyr_[0].w; }
@@ -203,6 +204,7 @@ private:
     ComputePipe pipeTFlowPolish_;
     ComputePipe pipeTFlowRefine_;
     ComputePipe pipeSynthRgba_;
+    ComputePipe pipeSynthRgba8_;
 
     // Feature pyramid: 2 ring slots x 5 levels + scratch raw
     VkTex featRaw_[5];

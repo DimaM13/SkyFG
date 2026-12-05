@@ -18,5 +18,9 @@ decky-plugin/package-lock.json
 __pycache__/
 *.py[cod]
 node_modules/
+mako-exp/upstream/
+mako-exp/mako-repo/
+mako-exp/stage/
+mako-exp/build-linux/
 .DS_Store
 Thumbs.db

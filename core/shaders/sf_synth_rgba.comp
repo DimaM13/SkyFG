@@ -7,7 +7,11 @@ layout(set = 0, binding = 1) uniform sampler2D uTex1;
 layout(set = 0, binding = 2) uniform sampler2D uTFlow;
 layout(set = 0, binding = 3) uniform sampler2D uTMask;
 layout(set = 0, binding = 4) uniform sampler2D uSceneTex;
+#ifdef OUT_RGBA8
+layout(set = 0, binding = 5, rgba8) uniform writeonly image2D uOutRgba;
+#else
 layout(set = 0, binding = 5, rgba16f) uniform writeonly image2D uOutRgba;
+#endif
 
 layout(push_constant) uniform PC {
     int outW;
