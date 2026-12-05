@@ -7,8 +7,8 @@
 
 #define SKYFG_VERSION_MAJOR 1
 #define SKYFG_VERSION_MINOR 0
-#define SKYFG_VERSION_PATCH 2
-#define SKYFG_VERSION_STR   "1.0.2"
+#define SKYFG_VERSION_PATCH 3
+#define SKYFG_VERSION_STR   "1.0.3"
 
 namespace skyfg {
 
@@ -29,7 +29,7 @@ struct SkyFgSettings {
     PacingPolicy policy = PacingPolicy::Fixed;
     int multiplier = 2;              // 2..4 in Fixed mode
     int adaptiveTargetFps = 60;      // 30..240 in Adaptive mode
-    int flowScalePercent = 75;       // 25..100 (default 75%; 50% ultra-fast on Steam Deck)
+    int flowScalePercent = 50;       // 25..100 (default 50% tuned for Steam Deck 15W APU; 75% desktop)
     float hudProtect = 0.85f;        // 0.0..1.0 gaming HUD & crosshair protection
     bool compareMode = false;        // Live split-screen: Left = original, Right = SkyFG
     bool allowHdr = true;            // Native FP16/PQ HDR10/scRGB interpolation
@@ -45,7 +45,7 @@ struct SkyFgLiveStatus {
     bool compareMode = false;
     int width = 0;
     int height = 0;
-    int flowScalePercent = 75;
+    int flowScalePercent = 50;
     int activeMultiplier = 1;        // 1 = passthrough, 2..4 = generating
     float sourceFps = 0.0f;
     float outputFps = 0.0f;

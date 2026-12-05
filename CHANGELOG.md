@@ -3,6 +3,18 @@
 All notable changes to **SkyFG** are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/).
 
+## [1.0.3] - 2026-12-05
+
+### Fixed (Real-Hardware Frame Delivery Pacing & Steam Deck Performance)
+- **Dedicated Async Present Pacing Thread (`presentThread_`) + Thread-Safe `VkQueue` Guard**:
+  - Diagnosed from Steam Deck `skyfg.log`: with `DISABLE_GAMESCOPE_WSI=1`, Gamescope/XWayland does not queue back-to-back `FIFO` presents across consecutive VBlanks — submitting `genPresent` and `realPresent` 0.1 ms apart caused `realImg` to overwrite `genImg` in the same refresh cycle, dropping generated frames on screen.
+  - `SkyFG v1.0.3` offloads `[gen0..gen(n-1), real]` presentation to a dedicated high-precision async pacer thread protected by per-`VkQueue` mutex hooks (`vkQueueSubmit`, `vkQueueSubmit2`, `vkQueueWaitIdle`, `vkQueueBindSparse`, `vkDeviceWaitIdle`).
+  - Waits for GPU completion (`batchFence`) and delivers every frame spaced evenly across display VBlanks (`16.67 ms` for `30→60`, `11.11 ms` for `30→90` / `45→90`) with **zero game-thread sleep stall**.
+- **Steam Deck 15W APU Tuning (`flowScalePercent = 50%` default)**:
+  - Cut optical-flow L0 pixel count by `2.25×` (`480×300` → `320×200`, matching 1/4-res hardware optical flow on 800p) so heavy 40 FPS Deck games stay locked at `30→60` instead of dropping to `26–28 FPS`.
+- **Real GPU Completion & Inter-Frame Gap Telemetry (`skyfg.log`)**:
+  - Logs true GPU completion latency (`gpu=X.Xms`) and measured display delivery spacing (`gap=16.6ms`) every second in `/home/deck/.cache/skyfg/skyfg.log`.
+
 ## [1.0.2] - 2026-12-05
 
 ### Fixed (Critical AMD RADV / Steam Deck Rendering & Pacing Fixes)

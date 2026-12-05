@@ -100,7 +100,7 @@ const PRESET_MAP: Record<string, { label: string; patch: Partial<SkyFgConfig> }>
       enabled: true,
       policy: 'fixed',
       multiplier: 2,
-      flowScalePercent: 75,
+      flowScalePercent: 50,
       hudProtect: 0.85,
       maxRefreshHz: 60,
       sourceFpsCap: 30,
@@ -113,7 +113,7 @@ const PRESET_MAP: Record<string, { label: string; patch: Partial<SkyFgConfig> }>
       enabled: true,
       policy: 'fixed',
       multiplier: 3,
-      flowScalePercent: 65,
+      flowScalePercent: 45,
       hudProtect: 0.85,
       maxRefreshHz: 90,
       sourceFpsCap: 30,
@@ -126,7 +126,7 @@ const PRESET_MAP: Record<string, { label: string; patch: Partial<SkyFgConfig> }>
       enabled: true,
       policy: 'fixed',
       multiplier: 2,
-      flowScalePercent: 75,
+      flowScalePercent: 50,
       hudProtect: 0.85,
       maxRefreshHz: 90,
       sourceFpsCap: 45,
@@ -134,12 +134,12 @@ const PRESET_MAP: Record<string, { label: string; patch: Partial<SkyFgConfig> }>
     },
   },
   fast15w: {
-    label: '15W Быстрый (30→60 • 50%)',
+    label: '15W Макс. скорость (35%)',
     patch: {
       enabled: true,
       policy: 'fixed',
       multiplier: 2,
-      flowScalePercent: 50,
+      flowScalePercent: 35,
       hudProtect: 0.85,
       maxRefreshHz: 60,
       sourceFpsCap: 30,
@@ -152,7 +152,7 @@ const PRESET_MAP: Record<string, { label: string; patch: Partial<SkyFgConfig> }>
       enabled: true,
       policy: 'adaptive',
       adaptiveTargetFps: 60,
-      flowScalePercent: 70,
+      flowScalePercent: 50,
       hudProtect: 0.85,
       maxRefreshHz: 60,
       sourceFpsCap: 0,
@@ -165,7 +165,7 @@ const PRESET_MAP: Record<string, { label: string; patch: Partial<SkyFgConfig> }>
       enabled: true,
       policy: 'adaptive',
       adaptiveTargetFps: 90,
-      flowScalePercent: 65,
+      flowScalePercent: 45,
       hudProtect: 0.85,
       maxRefreshHz: 90,
       sourceFpsCap: 0,
@@ -493,7 +493,7 @@ const Content: React.FC = () => {
   return (
     <>
       {/* 1. Live Status Card (strictly 100% box-sizing, zero horizontal overflow) */}
-      <PanelSection title={`SkyFG v${env?.version || '1.0.2'}`}>
+      <PanelSection title={`SkyFG v${env?.version || '1.0.3'}`}>
         <PanelSectionRow>
           <div
             style={{
@@ -644,7 +644,7 @@ const Content: React.FC = () => {
         <PanelSectionRow>
           <SliderField
             label="Flow Scale (%)"
-            description="75% баланс • 50% быстрее на 15W"
+            description="50% оптимум Deck • 35% макс. FPS • 75% качество"
             value={cfg.flowScalePercent}
             min={25}
             max={100}

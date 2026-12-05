@@ -164,6 +164,8 @@ void testLayerAbi(const char* layerPath) {
     CHECK(ni.pfnGetInstanceProcAddr != nullptr && ni.pfnGetDeviceProcAddr != nullptr, "valid layer proc addrs");
     CHECK(ni.pfnGetDeviceProcAddr(VK_NULL_HANDLE, "vkCreateSwapchainKHR") != nullptr, "hooks vkCreateSwapchainKHR");
     CHECK(ni.pfnGetDeviceProcAddr(VK_NULL_HANDLE, "vkQueuePresentKHR") != nullptr, "hooks vkQueuePresentKHR");
+    CHECK(ni.pfnGetDeviceProcAddr(VK_NULL_HANDLE, "vkQueueSubmit") != nullptr, "hooks vkQueueSubmit");
+    CHECK(ni.pfnGetDeviceProcAddr(VK_NULL_HANDLE, "vkDeviceWaitIdle") != nullptr, "hooks vkDeviceWaitIdle");
     std::printf("[3] Vulkan Implicit Layer ABI (%s, v%s): PASS\n", layerPath, verFn());
 #ifdef _WIN32
     FreeLibrary(mod);

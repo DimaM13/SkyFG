@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
@@ -35,6 +36,7 @@ struct QueueInfo {
     VkDevice device = VK_NULL_HANDLE;
     uint32_t familyIndex = 0;
     uint32_t queueIndex = 0;
+    std::shared_ptr<std::mutex> mutex;
 };
 
 struct DeviceData {
@@ -67,6 +69,10 @@ struct DeviceData {
     PFN_vkEndCommandBuffer EndCommandBuffer = nullptr;
     PFN_vkResetCommandBuffer ResetCommandBuffer = nullptr;
     PFN_vkQueueSubmit QueueSubmit = nullptr;
+    PFN_vkQueueSubmit2 QueueSubmit2 = nullptr;
+    PFN_vkQueueSubmit2KHR QueueSubmit2KHR = nullptr;
+    PFN_vkQueueWaitIdle QueueWaitIdle = nullptr;
+    PFN_vkQueueBindSparse QueueBindSparse = nullptr;
     PFN_vkCreateSemaphore CreateSemaphore = nullptr;
     PFN_vkDestroySemaphore DestroySemaphore = nullptr;
     PFN_vkCreateFence CreateFence = nullptr;
@@ -123,7 +129,14 @@ public:
 
     void trackQueue(VkQueue q, VkDevice dev, uint32_t family, uint32_t idx) {
         std::unique_lock lock(mu_);
-        queues_[q] = QueueInfo{ dev, family, idx };
+        auto it = queues_.find(q);
+        if (it != queues_.end() && it->second.mutex) {
+            it->second.device = dev;
+            it->second.familyIndex = family;
+            it->second.queueIndex = idx;
+            return;
+        }
+        queues_[q] = QueueInfo{ dev, family, idx, std::make_shared<std::mutex>() };
     }
 
     bool findQueue(VkQueue q, QueueInfo& out) {
@@ -134,6 +147,22 @@ public:
         return true;
     }
 
+    std::shared_ptr<std::mutex> queueMutex(VkQueue q) {
+        {
+            std::shared_lock lock(mu_);
+            auto it = queues_.find(q);
+            if (it != queues_.end() && it->second.mutex) {
+                return it->second.mutex;
+            }
+        }
+        std::unique_lock lock(mu_);
+        auto& qi = queues_[q];
+        if (!qi.mutex) {
+            qi.mutex = std::make_shared<std::mutex>();
+        }
+        return qi.mutex;
+    }
+
     void untrackQueuesForDevice(VkDevice dev) {
         std::unique_lock lock(mu_);
         for (auto it = queues_.begin(); it != queues_.end();) {
@@ -142,34 +171,50 @@ public:
         }
     }
 
-    void addSwapchain(VkSwapchainKHR sc, std::shared_ptr<SwapchainContext> ctx) {
+    void addSwapchain(VkSwapchainKHR sc, VkDevice dev, std::shared_ptr<SwapchainContext> ctx) {
         std::unique_lock lock(mu_);
-        swapchains_[sc] = std::move(ctx);
+        swapchains_[sc] = SwapchainEntry{ dev, std::move(ctx) };
     }
 
     std::shared_ptr<SwapchainContext> findSwapchain(VkSwapchainKHR sc) {
         std::shared_lock lock(mu_);
         auto it = swapchains_.find(sc);
-        return (it != swapchains_.end()) ? it->second : nullptr;
+        return (it != swapchains_.end()) ? it->second.ctx : nullptr;
     }
 
     std::shared_ptr<SwapchainContext> takeSwapchain(VkSwapchainKHR sc) {
         std::unique_lock lock(mu_);
         auto it = swapchains_.find(sc);
         if (it == swapchains_.end()) return nullptr;
-        auto ctx = std::move(it->second);
+        auto ctx = std::move(it->second.ctx);
         swapchains_.erase(it);
         return ctx;
+    }
+
+    std::vector<std::shared_ptr<SwapchainContext>> swapchainsForDevice(VkDevice dev) {
+        std::shared_lock lock(mu_);
+        std::vector<std::shared_ptr<SwapchainContext>> out;
+        for (const auto& kv : swapchains_) {
+            if (kv.second.device == dev && kv.second.ctx) {
+                out.push_back(kv.second.ctx);
+            }
+        }
+        return out;
     }
 
     ConfigStore& configStore() { return configStore_; }
 
 private:
+    struct SwapchainEntry {
+        VkDevice device = VK_NULL_HANDLE;
+        std::shared_ptr<SwapchainContext> ctx;
+    };
+
     std::shared_mutex mu_;
     std::unordered_map<void*, std::shared_ptr<InstanceData>> instances_;
     std::unordered_map<void*, std::shared_ptr<DeviceData>> devices_;
     std::unordered_map<VkQueue, QueueInfo> queues_;
-    std::unordered_map<VkSwapchainKHR, std::shared_ptr<SwapchainContext>> swapchains_;
+    std::unordered_map<VkSwapchainKHR, SwapchainEntry> swapchains_;
     ConfigStore configStore_;
 };
 

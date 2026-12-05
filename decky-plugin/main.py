@@ -9,14 +9,14 @@ import subprocess
 from pathlib import Path
 from typing import Any, Dict
 
-SKYFG_VERSION = "1.0.2"
+SKYFG_VERSION = "1.0.3"
 
 DEFAULT_CONFIG: Dict[str, Any] = {
     "enabled": True,
     "policy": "fixed",
     "multiplier": 2,
     "adaptiveTargetFps": 60,
-    "flowScalePercent": 75,
+    "flowScalePercent": 50,
     "hudProtect": 0.85,
     "compareMode": False,
     "allowHdr": True,
@@ -139,7 +139,7 @@ class Plugin:
         cfg["policy"] = "adaptive" if cfg.get("policy") == "adaptive" else "fixed"
         cfg["multiplier"] = max(2, min(4, int(cfg.get("multiplier", 2))))
         cfg["adaptiveTargetFps"] = max(30, min(240, int(cfg.get("adaptiveTargetFps", 60))))
-        cfg["flowScalePercent"] = max(25, min(100, int(cfg.get("flowScalePercent", 75))))
+        cfg["flowScalePercent"] = max(25, min(100, int(cfg.get("flowScalePercent", 50))))
         cfg["hudProtect"] = round(max(0.0, min(1.0, float(cfg.get("hudProtect", 0.85)))), 2)
         cfg["compareMode"] = bool(cfg.get("compareMode", False))
         cfg["allowHdr"] = bool(cfg.get("allowHdr", True))

@@ -34,6 +34,7 @@ public:
     FramePlan planPresent(uint64_t nowNs, const SkyFgSettings& settings);
 
     float sourceFps() const { return emaIntervalNs_ > 0.0 ? static_cast<float>(1e9 / emaIntervalNs_) : 0.0f; }
+    double emaIntervalNs() const { return emaIntervalNs_; }
     int currentMultiplier() const { return activeMult_; }
 
 private:
