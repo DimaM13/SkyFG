@@ -9,7 +9,7 @@ import subprocess
 from pathlib import Path
 from typing import Any, Dict
 
-SKYFG_VERSION = "1.0.1"
+SKYFG_VERSION = "1.0.2"
 
 DEFAULT_CONFIG: Dict[str, Any] = {
     "enabled": True,
@@ -22,6 +22,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "allowHdr": True,
     "presentMode": "auto",
     "maxRefreshHz": 90,
+    "sourceFpsCap": 0,
     "diagnostics": False,
 }
 
@@ -79,6 +80,10 @@ def _config_path() -> Path:
 
 def _status_path() -> Path:
     return _user_home() / ".cache" / "skyfg" / "status.json"
+
+
+def _log_path() -> Path:
+    return _user_home() / ".cache" / "skyfg" / "skyfg.log"
 
 
 def _layer_lib_dir() -> Path:
@@ -144,6 +149,8 @@ class Plugin:
             else "auto"
         )
         cfg["maxRefreshHz"] = max(30, min(360, int(cfg.get("maxRefreshHz", 90))))
+        raw_cap = int(cfg.get("sourceFpsCap", 0))
+        cfg["sourceFpsCap"] = 0 if raw_cap == 0 else max(20, min(120, raw_cap))
         cfg["diagnostics"] = bool(cfg.get("diagnostics", False))
 
         p = _config_path()
@@ -185,6 +192,7 @@ class Plugin:
             "version": SKYFG_VERSION,
             "layerInstalled": so.is_file() and _priv_manifest_path().is_file(),
             "layerPath": str(so),
+            "logPath": str(_log_path()),
             "launcherInstalled": launcher.is_file(),
             "bundledReady": bundled.is_file(),
             "needsUpdate": needs_update,

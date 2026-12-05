@@ -281,9 +281,10 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_CreateSwapchainKHR(
         }
     }
 
-    // Apply optional present-mode override if supported by surface
-    if (settings.presentMode != PresentModePref::Auto &&
-        devData->instanceData && devData->instanceData->GetPhysicalDeviceSurfacePresentModesKHR) {
+    // On Auto or Fifo, ALWAYS prefer FIFO so Gamescope/Xwayland presents generated + real frames
+    // strictly in order without MAILBOX overwriting or IMMEDIATE tearing / uncapped 700 FPS spikes!
+    const VkPresentModeKHR origPresentMode = pCreateInfo->presentMode;
+    if (devData->instanceData && devData->instanceData->GetPhysicalDeviceSurfacePresentModesKHR) {
         uint32_t pmCount = 0;
         if (devData->instanceData->GetPhysicalDeviceSurfacePresentModesKHR(
                 devData->physicalDevice, pCreateInfo->surface, &pmCount, nullptr) == VK_SUCCESS && pmCount > 0) {
@@ -305,7 +306,8 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_CreateSwapchainKHR(
         return devData->CreateSwapchainKHR(device, pCreateInfo, pAllocator, pSwapchain);
     }
 
-    auto ctx = std::make_shared<SwapchainContext>(devData, *pSwapchain, modInfo, canExpand);
+    auto ctx = std::make_shared<SwapchainContext>(
+        devData, *pSwapchain, modInfo, origPresentMode, pCreateInfo->minImageCount, canExpand);
     ctx->init(settings, devData->defaultGraphicsFamily);
     LayerRegistry::get().addSwapchain(*pSwapchain, std::move(ctx));
     return VK_SUCCESS;

@@ -7,8 +7,8 @@
 
 #define SKYFG_VERSION_MAJOR 1
 #define SKYFG_VERSION_MINOR 0
-#define SKYFG_VERSION_PATCH 1
-#define SKYFG_VERSION_STR   "1.0.1"
+#define SKYFG_VERSION_PATCH 2
+#define SKYFG_VERSION_STR   "1.0.2"
 
 namespace skyfg {
 
@@ -35,7 +35,8 @@ struct SkyFgSettings {
     bool allowHdr = true;            // Native FP16/PQ HDR10/scRGB interpolation
     PresentModePref presentMode = PresentModePref::Auto;
     int maxRefreshHz = 90;           // Display cap (60 for Deck LCD, 90 for Deck OLED, 120+ desktop)
-    bool diagnostics = false;        // Verbose stderr logging
+    int sourceFpsCap = 0;            // Optional clean game FPS cap (0 = off, 30 / 40 / 45 / 60)
+    bool diagnostics = false;        // Extra verbose logging into ~/.cache/skyfg/skyfg.log
 };
 
 struct SkyFgLiveStatus {
@@ -82,10 +83,17 @@ public:
     // Write throttled live status JSON (~1 Hz) for Decky UI.
     void publishStatus(const SkyFgLiveStatus& st, uint64_t nowNs, bool force = false);
 
+    // Append a timestamped diagnostic line to ~/.cache/skyfg/skyfg.log.
+    void logLine(const std::string& line, bool truncateFirst = false);
+
+    std::string logPath() const;
+
 private:
     std::mutex mu_;
     std::string configPath_;
     std::string statusPath_;
+    std::string logPath_;
+    bool logInitialized_ = false;
     SkyFgSettings cached_{};
     bool hasLoadedOnce_ = false;
     uint64_t lastPollNs_ = 0;

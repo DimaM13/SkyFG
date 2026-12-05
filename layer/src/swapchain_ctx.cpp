@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
+#include <sstream>
 #include <thread>
 
 namespace skyfg::layer {
@@ -31,8 +33,8 @@ bool isHdrSwapchain(VkFormat fmt, VkColorSpaceKHR cs, int& outTransfer, int& out
     outTransfer = 0;
     outMatrix = 0;
     if (cs == VK_COLOR_SPACE_HDR10_ST2084_EXT) {
-        outTransfer = 2; // PQ
-        outMatrix = 1;   // BT.2020
+        outTransfer = 2;
+        outMatrix = 1;
         return true;
     }
     if (cs == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT ||
@@ -43,7 +45,6 @@ bool isHdrSwapchain(VkFormat fmt, VkColorSpaceKHR cs, int& outTransfer, int& out
         return true;
     }
     if (isSrgbFormat(fmt)) {
-        // Blitting *_SRGB -> RGBA16F converts to exact FP16 linear with zero banding
         outTransfer = 1;
         outMatrix = 0;
         return false;
@@ -64,17 +65,32 @@ std::string formatToString(VkFormat fmt) {
     }
 }
 
+const char* presentModeName(VkPresentModeKHR pm) {
+    switch (pm) {
+        case VK_PRESENT_MODE_IMMEDIATE_KHR: return "IMMEDIATE";
+        case VK_PRESENT_MODE_MAILBOX_KHR: return "MAILBOX";
+        case VK_PRESENT_MODE_FIFO_KHR: return "FIFO";
+        case VK_PRESENT_MODE_FIFO_RELAXED_KHR: return "FIFO_RELAXED";
+        default: return "OTHER";
+    }
+}
+
 } // namespace
 
 SwapchainContext::SwapchainContext(
     std::shared_ptr<DeviceData> dev,
     VkSwapchainKHR swapchain,
     const VkSwapchainCreateInfoKHR& createInfo,
+    VkPresentModeKHR origPresentMode,
+    uint32_t origMinImages,
     bool canExpandPresent)
     : dev_(std::move(dev)),
       swapchain_(swapchain),
       swapchainFormat_(createInfo.imageFormat),
       colorSpace_(createInfo.imageColorSpace),
+      origPresentMode_(origPresentMode),
+      actualPresentMode_(createInfo.presentMode),
+      origMinImages_(origMinImages),
       width_(createInfo.imageExtent.width),
       height_(createInfo.imageExtent.height),
       canExpandPresent_(canExpandPresent) {
@@ -148,8 +164,12 @@ void SwapchainContext::destroyPrivateTex(PrivateTex& t) {
 
 bool SwapchainContext::init(const SkyFgSettings& initialSettings, uint32_t queueFamily) {
     std::lock_guard<std::mutex> lock(mu_);
+    auto& store = LayerRegistry::get().configStore();
+
     if (!dev_ || !dev_->supportsRgba16fStorage || width_ < 160 || height_ < 96) {
         permanentlyDisabled_ = true;
+        store.logLine("[SkyFG] Swapchain bypassed (unsupported format or tiny window " +
+                      std::to_string(width_) + "x" + std::to_string(height_) + ")");
         return false;
     }
 
@@ -164,6 +184,22 @@ bool SwapchainContext::init(const SkyFgSettings& initialSettings, uint32_t queue
         return false;
     }
 
+    // Never request more extra generated frames than spare swapchain images beyond app's minImageCount
+    const int spare = static_cast<int>(imgCount) - static_cast<int>(origMinImages_);
+    maxGenCapacity_ = canExpandPresent_ ? std::clamp(spare, 0, 3) : 0;
+
+    std::ostringstream ss;
+    ss << "[SkyFG v" << SKYFG_VERSION_STR << "] Swapchain created: gpu=\"" << dev_->gpuName
+       << "\" res=" << width_ << "x" << height_
+       << " fmt=" << formatName_
+       << " hdr=" << (isHdr_ ? 1 : 0)
+       << " transfer=" << transferMode_
+       << " present=" << presentModeName(origPresentMode_) << "->" << presentModeName(actualPresentMode_)
+       << " images=" << origMinImages_ << "->" << imgCount
+       << " maxGen=" << maxGenCapacity_
+       << " flowScale=" << initialSettings.flowScalePercent << "%";
+    store.logLine(ss.str());
+
     return ensureEngine(initialSettings, queueFamily);
 }
 
@@ -173,9 +209,11 @@ bool SwapchainContext::ensureEngine(const SkyFgSettings& settings, uint32_t queu
         return true;
     }
 
-    // Drain any in-flight SkyFG batch before rebuilding resources
-    if (batchFence_ != VK_NULL_HANDLE) {
-        dev_->WaitForFences(dev_->device, 1, &batchFence_, VK_TRUE, 2'000'000'000ULL);
+    // Drain all 4 in-flight sync slots cleanly before rebuilding
+    for (int i = 0; i < kSyncSlots; ++i) {
+        if (syncSlots_[i].batchFence != VK_NULL_HANDLE) {
+            dev_->WaitForFences(dev_->device, 1, &syncSlots_[i].batchFence, VK_TRUE, 2'000'000'000ULL);
+        }
     }
 
     if (cmdPool_ == VK_NULL_HANDLE || queueFamily_ != queueFamily) {
@@ -194,29 +232,21 @@ bool SwapchainContext::ensureEngine(const SkyFgSettings& settings, uint32_t queu
             return false;
         }
 
-        VkCommandBuffer bufs[4]{};
+        VkCommandBuffer bufs[kSyncSlots * 4]{};
         VkCommandBufferAllocateInfo cbai{};
         cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
         cbai.commandPool = cmdPool_;
         cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-        cbai.commandBufferCount = 4;
+        cbai.commandBufferCount = kSyncSlots * 4;
         if (dev_->AllocateCommandBuffers(dev_->device, &cbai, bufs) != VK_SUCCESS) {
             permanentlyDisabled_ = true;
             return false;
         }
-        cmdEstimate_ = bufs[0];
-        cmdGen_[0] = bufs[1];
-        cmdGen_[1] = bufs[2];
-        cmdGen_[2] = bufs[3];
-    }
-
-    if (batchFence_ == VK_NULL_HANDLE) {
-        VkFenceCreateInfo fci{};
-        fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-        fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
-        if (dev_->CreateFence(dev_->device, &fci, nullptr, &batchFence_) != VK_SUCCESS) {
-            permanentlyDisabled_ = true;
-            return false;
+        for (int i = 0; i < kSyncSlots; ++i) {
+            syncSlots_[i].cmdEstimate = bufs[i * 4 + 0];
+            syncSlots_[i].cmdGen[0] = bufs[i * 4 + 1];
+            syncSlots_[i].cmdGen[1] = bufs[i * 4 + 2];
+            syncSlots_[i].cmdGen[2] = bufs[i * 4 + 3];
         }
     }
 
@@ -226,17 +256,35 @@ bool SwapchainContext::ensureEngine(const SkyFgSettings& settings, uint32_t queu
         sci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
         return dev_->CreateSemaphore(dev_->device, &sci, nullptr, &s) == VK_SUCCESS;
     };
-    if (!makeSem(copyDoneSem_) ||
-        !makeSem(acquireSem_[0]) || !makeSem(acquireSem_[1]) || !makeSem(acquireSem_[2]) ||
-        !makeSem(genDoneSem_[0]) || !makeSem(genDoneSem_[1]) || !makeSem(genDoneSem_[2])) {
-        permanentlyDisabled_ = true;
-        return false;
+
+    for (int i = 0; i < kSyncSlots; ++i) {
+        auto& sl = syncSlots_[i];
+        if (sl.batchFence == VK_NULL_HANDLE) {
+            VkFenceCreateInfo fci{};
+            fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+            fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+            if (dev_->CreateFence(dev_->device, &fci, nullptr, &sl.batchFence) != VK_SUCCESS) {
+                permanentlyDisabled_ = true;
+                return false;
+            }
+        }
+        if (!makeSem(sl.estDoneSem) || !makeSem(sl.realReadySem)) {
+            permanentlyDisabled_ = true;
+            return false;
+        }
+        for (int k = 0; k < 3; ++k) {
+            if (!makeSem(sl.acquireSem[k]) || !makeSem(sl.genDoneSem[k]) || !makeSem(sl.genChainSem[k])) {
+                permanentlyDisabled_ = true;
+                return false;
+            }
+        }
     }
 
-    // Ring textures: FP16 for HDR & *_SRGB (exact linear conversion, zero banding), UNORM8 for plain SDR
     const VkFormat ringFmt = (isHdr_ || isSrgbFormat(swapchainFormat_))
         ? VK_FORMAT_R16G16B16A16_SFLOAT
-        : VK_FORMAT_R8G8B8A8_UNORM;
+        : (swapchainFormat_ == VK_FORMAT_B8G8R8A8_UNORM
+            ? VK_FORMAT_B8G8R8A8_UNORM
+            : VK_FORMAT_R8G8B8A8_UNORM);
     const VkImageUsageFlags ringUsage =
         VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     const VkImageUsageFlags outUsage =
@@ -261,15 +309,14 @@ bool SwapchainContext::ensureEngine(const SkyFgSettings& settings, uint32_t queu
 
     std::string err;
     if (!engine_.init(dev_->physicalDevice, dev_->device, dev_->engineVk, ecfg, err)) {
-        if (settings.diagnostics) {
-            std::fprintf(stderr, "[SkyFG] Engine init failed: %s\n", err.c_str());
-        }
+        LayerRegistry::get().configStore().logLine("[SkyFG] ERROR: Engine init failed: " + err);
         permanentlyDisabled_ = true;
         return false;
     }
 
     activeFlowScale_ = settings.flowScalePercent;
     hasValidPrev_ = false;
+    lastSubmittedSyncIdx_ = -1;
     pacer_.reset();
     resourcesReady_ = true;
     return true;
@@ -279,8 +326,10 @@ void SwapchainContext::destroy() {
     std::lock_guard<std::mutex> lock(mu_);
     if (!dev_ || dev_->device == VK_NULL_HANDLE) return;
 
-    if (batchFence_ != VK_NULL_HANDLE) {
-        dev_->WaitForFences(dev_->device, 1, &batchFence_, VK_TRUE, 2'000'000'000ULL);
+    for (int i = 0; i < kSyncSlots; ++i) {
+        if (syncSlots_[i].batchFence != VK_NULL_HANDLE) {
+            dev_->WaitForFences(dev_->device, 1, &syncSlots_[i].batchFence, VK_TRUE, 2'000'000'000ULL);
+        }
     }
 
     engine_.cleanup();
@@ -294,14 +343,19 @@ void SwapchainContext::destroy() {
             s = VK_NULL_HANDLE;
         }
     };
-    killSem(copyDoneSem_);
-    for (int i = 0; i < 3; ++i) {
-        killSem(acquireSem_[i]);
-        killSem(genDoneSem_[i]);
-    }
-    if (batchFence_ != VK_NULL_HANDLE) {
-        dev_->DestroyFence(dev_->device, batchFence_, nullptr);
-        batchFence_ = VK_NULL_HANDLE;
+    for (int i = 0; i < kSyncSlots; ++i) {
+        auto& sl = syncSlots_[i];
+        killSem(sl.estDoneSem);
+        killSem(sl.realReadySem);
+        for (int k = 0; k < 3; ++k) {
+            killSem(sl.acquireSem[k]);
+            killSem(sl.genDoneSem[k]);
+            killSem(sl.genChainSem[k]);
+        }
+        if (sl.batchFence != VK_NULL_HANDLE) {
+            dev_->DestroyFence(dev_->device, sl.batchFence, nullptr);
+            sl.batchFence = VK_NULL_HANDLE;
+        }
     }
     if (cmdPool_ != VK_NULL_HANDLE) {
         dev_->DestroyCommandPool(dev_->device, cmdPool_, nullptr);
@@ -331,7 +385,7 @@ void SwapchainContext::recordTransition(
     b.dstAccessMask = dstAccess;
     dev_->engineVk.cmdPipelineBarrier(
         cmd,
-        (oldLayout == VK_IMAGE_LAYOUT_UNDEFINED) ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : srcStage,
+        srcStage,
         dstStage,
         0,
         0, nullptr,
@@ -361,16 +415,76 @@ void SwapchainContext::recordBlitOrCopy(
     }
 }
 
-void SwapchainContext::paceUntil(uint64_t deadlineNs) {
+void SwapchainContext::paceUntil(uint64_t deadlineNs, uint64_t maxWaitNs) {
     const uint64_t now = steadyNowNs();
     if (deadlineNs <= now) return;
-    // Bound pacing wait to 35 ms so we never stall game responsiveness
-    const uint64_t waitNs = std::min<uint64_t>(deadlineNs - now, 35'000'000ULL);
-    if (waitNs > 1'200'000ULL) {
-        std::this_thread::sleep_for(std::chrono::nanoseconds(waitNs - 500'000ULL));
+    const uint64_t waitNs = std::min<uint64_t>(deadlineNs - now, maxWaitNs);
+    if (waitNs > 1'500'000ULL) {
+        std::this_thread::sleep_for(std::chrono::nanoseconds(waitNs - 600'000ULL));
     }
     while (steadyNowNs() < now + waitNs) {
         std::this_thread::yield();
+    }
+}
+
+void SwapchainContext::updateWindowedFps(
+    uint64_t nowNs,
+    int deliveredGen,
+    int plannedGen,
+    bool acquireFailed,
+    VkResult presentRes,
+    const SkyFgSettings& settings,
+    const char* stateNote) {
+    if (windowStartNs_ == 0) {
+        windowStartNs_ = nowNs;
+    }
+    winRealFrames_++;
+    winGenFrames_ += static_cast<uint32_t>(std::max(0, deliveredGen));
+    winPlannedGen_ += static_cast<uint32_t>(std::max(0, plannedGen));
+    if (acquireFailed) winAcqFails_++;
+
+    const double elapsedSec = static_cast<double>(nowNs - windowStartNs_) / 1e9;
+    if (elapsedSec >= 1.0) {
+        measuredSrcFps_ = static_cast<float>(static_cast<double>(winRealFrames_) / elapsedSec);
+        measuredOutFps_ = static_cast<float>(static_cast<double>(winRealFrames_ + winGenFrames_) / elapsedSec);
+
+        auto& store = LayerRegistry::get().configStore();
+        SkyFgLiveStatus st{};
+        st.active = (winGenFrames_ > 0);
+        st.hdr = isHdr_;
+        st.compareMode = settings.compareMode;
+        st.width = static_cast<int>(width_);
+        st.height = static_cast<int>(height_);
+        st.flowScalePercent = settings.flowScalePercent;
+        st.activeMultiplier = (winRealFrames_ > 0)
+            ? static_cast<int>(std::lround(static_cast<double>(winRealFrames_ + winGenFrames_) / winRealFrames_))
+            : 1;
+        st.sourceFps = measuredSrcFps_;
+        st.outputFps = measuredOutFps_;
+        st.gpuMs = emaGpuMs_;
+        st.policyName = (settings.policy == PacingPolicy::Adaptive) ? "adaptive" : "fixed";
+        st.gpuName = dev_->gpuName;
+        st.formatName = formatName_;
+        st.stateNote = stateNote;
+        store.publishStatus(st, nowNs, true);
+
+        char buf[384];
+        std::snprintf(
+            buf, sizeof(buf),
+            "[SkyFG] state=%s src=%.1f out=%.1f real=%u gen=%u/%u acqFail=%u gpu=%.2fms flow=%d%% cap=%d cmp=%d res=%d",
+            stateNote,
+            measuredSrcFps_, measuredOutFps_,
+            winRealFrames_, winGenFrames_, winPlannedGen_, winAcqFails_,
+            emaGpuMs_, settings.flowScalePercent, settings.sourceFpsCap,
+            settings.compareMode ? 1 : 0,
+            static_cast<int>(presentRes));
+        store.logLine(buf);
+
+        windowStartNs_ = nowNs;
+        winRealFrames_ = 0;
+        winGenFrames_ = 0;
+        winPlannedGen_ = 0;
+        winAcqFails_ = 0;
     }
 }
 
@@ -387,31 +501,18 @@ VkResult SwapchainContext::onQueuePresent(
     const SkyFgSettings settings = store.poll(nowNs);
 
     auto passthroughReal = [&](const char* note) -> VkResult {
-        SkyFgLiveStatus st{};
-        st.active = false;
-        st.hdr = isHdr_;
-        st.compareMode = settings.compareMode;
-        st.width = static_cast<int>(width_);
-        st.height = static_cast<int>(height_);
-        st.flowScalePercent = settings.flowScalePercent;
-        st.activeMultiplier = 1;
-        st.sourceFps = pacer_.sourceFps();
-        st.outputFps = st.sourceFps;
-        st.gpuMs = emaGpuMs_;
-        st.policyName = (settings.policy == PacingPolicy::Adaptive) ? "adaptive" : "fixed";
-        st.gpuName = dev_->gpuName;
-        st.formatName = formatName_;
-        st.stateNote = note;
-        store.publishStatus(st, nowNs);
-        return dev_->QueuePresentKHR(queue, &origPresent);
+        const VkResult r = dev_->QueuePresentKHR(queue, &origPresent);
+        updateWindowedFps(nowNs, 0, 0, false, r, settings, note);
+        return r;
     };
 
-    if (permanentlyDisabled_ || !canExpandPresent_ || !settings.enabled ||
+    if (permanentlyDisabled_ || maxGenCapacity_ <= 0 || !settings.enabled ||
         (isHdr_ && !settings.allowHdr) ||
         origPresent.swapchainCount != 1 || swapchainPosInBatch != 0 ||
         realImageIndex >= swapchainImages_.size()) {
         hasValidPrev_ = false;
         pacer_.reset();
+        lastCapAnchorNs_ = 0;
         return passthroughReal(!settings.enabled ? "disabled" : (isHdr_ && !settings.allowHdr ? "hdr_disabled" : "passthrough"));
     }
 
@@ -419,91 +520,126 @@ VkResult SwapchainContext::onQueuePresent(
         return passthroughReal("init_failed");
     }
 
-    const FramePlan plan = pacer_.planPresent(nowNs, settings);
+    // Optional clean Source FPS Cap (locks real game cadence e.g. 30->60 or 45->90 on Steam Deck!)
+    if (settings.sourceFpsCap >= 20) {
+        const uint64_t capPeriodNs = static_cast<uint64_t>(1'000'000'000.0 / static_cast<double>(settings.sourceFpsCap));
+        if (lastCapAnchorNs_ > 0 && nowNs < lastCapAnchorNs_ + capPeriodNs) {
+            paceUntil(lastCapAnchorNs_ + capPeriodNs, capPeriodNs);
+        }
+        const uint64_t afterCapNs = steadyNowNs();
+        if (lastCapAnchorNs_ == 0 || afterCapNs > lastCapAnchorNs_ + capPeriodNs * 2) {
+            lastCapAnchorNs_ = afterCapNs;
+        } else {
+            lastCapAnchorNs_ += capPeriodNs;
+        }
+    } else {
+        lastCapAnchorNs_ = 0;
+    }
+
+    const uint64_t frameStartNs = steadyNowNs();
+    FramePlan plan = pacer_.planPresent(frameStartNs, settings);
+    plan.genCount = std::min(plan.genCount, maxGenCapacity_);
+
     if (plan.resetHistory) {
         hasValidPrev_ = false;
         engine_.resetTemporalHistory();
     }
 
-    // Wait for our previous SkyFG batch to finish before reusing descriptor pool & command buffers
-    if (dev_->WaitForFences(dev_->device, 1, &batchFence_, VK_TRUE, 250'000'000ULL) != VK_SUCCESS) {
-        return passthroughReal("fence_timeout");
+    // Wait for the PREVIOUS SkyFG batch's GPU compute work to complete before resetting engine descPool_,
+    // while advancing syncIdx_ through our 4-slot semaphore ring so WSI NEVER collides with a live semaphore!
+    if (lastSubmittedSyncIdx_ >= 0) {
+        VkFence prevFence = syncSlots_[lastSubmittedSyncIdx_].batchFence;
+        if (dev_->WaitForFences(dev_->device, 1, &prevFence, VK_TRUE, 250'000'000ULL) != VK_SUCCESS) {
+            return passthroughReal("fence_timeout");
+        }
     }
-    dev_->ResetFences(dev_->device, 1, &batchFence_);
+    const int curIdx = syncIdx_;
+    syncIdx_ = (syncIdx_ + 1) % kSyncSlots;
+    FrameSyncSlot& slot = syncSlots_[curIdx];
+
+    if (dev_->WaitForFences(dev_->device, 1, &slot.batchFence, VK_TRUE, 250'000'000ULL) != VK_SUCCESS) {
+        return passthroughReal("slot_fence_timeout");
+    }
+    dev_->ResetFences(dev_->device, 1, &slot.batchFence);
     engine_.beginFrameBatch();
 
     const uint64_t tWorkStart = steadyNowNs();
     const bool doGenerate = hasValidPrev_ && (plan.genCount > 0);
 
-    // 1. Record Command Buffer 0: copy real swapchain image -> ringTex_[currSlot] + build pyramid (+ estimate pair)
-    dev_->ResetCommandBuffer(cmdEstimate_, 0);
+    // 1. Record Command Buffer 0: DCC-safe copy realImg -> ringTex_[currSlot] + pyramid (+ estimatePair)
+    dev_->ResetCommandBuffer(slot.cmdEstimate, 0);
     VkCommandBufferBeginInfo bi{};
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    dev_->BeginCommandBuffer(cmdEstimate_, &bi);
+    dev_->BeginCommandBuffer(slot.cmdEstimate, &bi);
 
     VkImage realImg = swapchainImages_[realImageIndex];
     PrivateTex& dstRing = ringTex_[currSlot_];
 
-    recordTransition(cmdEstimate_, realImg,
+    // CRITICAL FOR AMD RADV DCC: full memory-write flush from ALL_COMMANDS before reading swapchain image!
+    recordTransition(slot.cmdEstimate, realImg,
         VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-        VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0,
+        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT,
         VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-    recordTransition(cmdEstimate_, dstRing.image,
+    recordTransition(slot.cmdEstimate, dstRing.image,
         dstRing.layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
         VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
 
-    recordBlitOrCopy(cmdEstimate_, realImg, swapchainFormat_, dstRing.image, dstRing.format);
+    recordBlitOrCopy(slot.cmdEstimate, realImg, swapchainFormat_, dstRing.image, dstRing.format);
 
-    recordTransition(cmdEstimate_, realImg,
+    recordTransition(slot.cmdEstimate, realImg,
         VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
         VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-        VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0);
-    recordTransition(cmdEstimate_, dstRing.image,
+        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT);
+    recordTransition(slot.cmdEstimate, dstRing.image,
         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
         VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
     dstRing.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
-    engine_.recordBuildPyramid(cmdEstimate_, currSlot_, dstRing.view);
+    engine_.recordBuildPyramid(slot.cmdEstimate, currSlot_, dstRing.view);
     if (doGenerate) {
-        engine_.recordEstimatePair(cmdEstimate_, prevSlot_, currSlot_);
+        engine_.recordEstimatePair(slot.cmdEstimate, prevSlot_, currSlot_);
     }
-    dev_->EndCommandBuffer(cmdEstimate_);
+    dev_->EndCommandBuffer(slot.cmdEstimate);
 
-    // Submit Command Buffer 0 waiting on game's original wait semaphores
-    std::vector<VkPipelineStageFlags> waitStages(origPresent.waitSemaphoreCount, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    // Wait on ALL game render stages (COLOR_ATTACHMENT / COMPUTE / TRANSFER) before copying realImg!
+    std::vector<VkPipelineStageFlags> waitStages(origPresent.waitSemaphoreCount, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+    VkSemaphore estSigSem = doGenerate ? slot.estDoneSem : slot.realReadySem;
     VkSubmitInfo estSub{};
     estSub.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     estSub.waitSemaphoreCount = origPresent.waitSemaphoreCount;
     estSub.pWaitSemaphores = origPresent.pWaitSemaphores;
     estSub.pWaitDstStageMask = waitStages.empty() ? nullptr : waitStages.data();
     estSub.commandBufferCount = 1;
-    estSub.pCommandBuffers = &cmdEstimate_;
+    estSub.pCommandBuffers = &slot.cmdEstimate;
     estSub.signalSemaphoreCount = 1;
-    estSub.pSignalSemaphores = &copyDoneSem_;
+    estSub.pSignalSemaphores = &estSigSem;
 
-    if (dev_->QueueSubmit(queue, 1, &estSub, doGenerate ? VK_NULL_HANDLE : batchFence_) != VK_SUCCESS) {
-        // Fallback: signal fence via wait and pass through cleanly
-        return dev_->QueuePresentKHR(queue, &origPresent);
+    if (dev_->QueueSubmit(queue, 1, &estSub, doGenerate ? VK_NULL_HANDLE : slot.batchFence) != VK_SUCCESS) {
+        return passthroughReal("est_submit_failed");
     }
 
     int deliveredGen = 0;
-    VkSemaphore realWaitSem = copyDoneSem_;
+    bool acqFailed = false;
+    bool realReadySignaled = !doGenerate;
 
-    // 2. Synthesize & present each paced intermediate frame BEFORE presenting the real frame
+    // 2. Synthesize & present each generated frame strictly BEFORE realImg (with full GPU semaphore chaining!)
     if (doGenerate) {
+        VkSemaphore prevStageSem = slot.estDoneSem;
         for (int k = 0; k < plan.genCount; ++k) {
             uint32_t genImgIdx = 0;
             const VkResult acq = dev_->AcquireNextImageKHR(
-                dev_->device, swapchain_, 50'000'000ULL, acquireSem_[k], VK_NULL_HANDLE, &genImgIdx);
-            if ((acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR) || genImgIdx >= swapchainImages_.size()) {
-                // Swapchain busy or resizing: cleanly finish batch and present real frame!
+                dev_->device, swapchain_, 60'000'000ULL, slot.acquireSem[k], VK_NULL_HANDLE, &genImgIdx);
+            if ((acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR) ||
+                genImgIdx >= swapchainImages_.size() ||
+                genImgIdx == realImageIndex) {
+                acqFailed = true;
                 break;
             }
 
-            VkCommandBuffer cmd = cmdGen_[k];
+            VkCommandBuffer cmd = slot.cmdGen[k];
             dev_->ResetCommandBuffer(cmd, 0);
             dev_->BeginCommandBuffer(cmd, &bi);
 
@@ -531,9 +667,11 @@ VkResult SwapchainContext::onQueuePresent(
             genOutTex_.layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
 
             VkImage genImg = swapchainImages_[genImgIdx];
+            // Keep srcStage == TRANSFER_BIT (matching acquireSem waitDstStage) so RADV DCC init
+            // is strictly ordered AFTER AcquireNextImageKHR finishes scanning out genImg!
             recordTransition(cmd, genImg,
                 VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
                 VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
 
             recordBlitOrCopy(cmd, genOutTex_.image, genOutTex_.format, genImg, swapchainFormat_);
@@ -541,34 +679,51 @@ VkResult SwapchainContext::onQueuePresent(
             recordTransition(cmd, genImg,
                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
                 VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-                VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0);
+                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT);
 
             dev_->EndCommandBuffer(cmd);
 
-            VkSemaphore gWaits[2] = { acquireSem_[k], realWaitSem };
-            VkPipelineStageFlags gStages[2] = { VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT };
             const bool isLastGen = (k == plan.genCount - 1);
+            VkSemaphore gWaits[2] = { slot.acquireSem[k], prevStageSem };
+            VkPipelineStageFlags gStages[2] = {
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+            };
+            // Signal BOTH genDoneSem[k] (for genPresent) AND chain/realReadySem (for strict GPU ordering!)
+            VkSemaphore gSignals[2] = {
+                slot.genDoneSem[k],
+                isLastGen ? slot.realReadySem : slot.genChainSem[k]
+            };
 
             VkSubmitInfo gSub{};
             gSub.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-            gSub.waitSemaphoreCount = (k == 0) ? 2u : 1u;
+            gSub.waitSemaphoreCount = 2;
             gSub.pWaitSemaphores = gWaits;
             gSub.pWaitDstStageMask = gStages;
             gSub.commandBufferCount = 1;
             gSub.pCommandBuffers = &cmd;
-            gSub.signalSemaphoreCount = 1;
-            gSub.pSignalSemaphores = &genDoneSem_[k];
+            gSub.signalSemaphoreCount = 2;
+            gSub.pSignalSemaphores = gSignals;
 
-            if (dev_->QueueSubmit(queue, 1, &gSub, isLastGen ? batchFence_ : VK_NULL_HANDLE) != VK_SUCCESS) {
+            if (dev_->QueueSubmit(queue, 1, &gSub, isLastGen ? slot.batchFence : VK_NULL_HANDLE) != VK_SUCCESS) {
+                acqFailed = true;
                 break;
             }
+            if (isLastGen) {
+                realReadySignaled = true;
+            } else {
+                prevStageSem = slot.genChainSem[k];
+            }
 
-            paceUntil(plan.deadlinesNs[k]);
+            // On FIFO, Gamescope/WSI already queues & paces frames at display VSync cleanly
+            if (actualPresentMode_ != VK_PRESENT_MODE_FIFO_KHR && k > 0) {
+                paceUntil(plan.deadlinesNs[k]);
+            }
 
             VkPresentInfoKHR genPresent{};
             genPresent.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
             genPresent.waitSemaphoreCount = 1;
-            genPresent.pWaitSemaphores = &genDoneSem_[k];
+            genPresent.pWaitSemaphores = &slot.genDoneSem[k];
             genPresent.swapchainCount = 1;
             genPresent.pSwapchains = &swapchain_;
             genPresent.pImageIndices = &genImgIdx;
@@ -579,30 +734,31 @@ VkResult SwapchainContext::onQueuePresent(
             deliveredGen++;
         }
 
-        // If we broke out before signaling batchFence_, submit a tiny empty fence signal on the queue
-        if (deliveredGen < plan.genCount) {
-            VkSubmitInfo fenceSub{};
-            fenceSub.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-            dev_->QueueSubmit(queue, 0, nullptr, batchFence_);
+        // If we broke out early before signaling realReadySem & batchFence, bridge prevStageSem -> realReadySem!
+        if (!realReadySignaled) {
+            VkPipelineStageFlags bridgeStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+            VkSubmitInfo bridgeSub{};
+            bridgeSub.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+            bridgeSub.waitSemaphoreCount = 1;
+            bridgeSub.pWaitSemaphores = &prevStageSem;
+            bridgeSub.pWaitDstStageMask = &bridgeStage;
+            bridgeSub.signalSemaphoreCount = 1;
+            bridgeSub.pSignalSemaphores = &slot.realReadySem;
+            dev_->QueueSubmit(queue, 1, &bridgeSub, slot.batchFence);
+            realReadySignaled = true;
         }
     }
 
-    // 3. Present the real game frame cleanly after generated frames
-    if (deliveredGen > 0) {
+    // 3. Present the real game frame ALWAYS waiting on slot.realReadySem (NEVER unsynchronized!)
+    if (deliveredGen > 0 && actualPresentMode_ != VK_PRESENT_MODE_FIFO_KHR) {
         paceUntil(plan.deadlinesNs[plan.genCount]);
     }
     VkPresentInfoKHR realPresent = origPresent;
-    // Wait on copyDoneSem_ (only if no generated frame already consumed it!)
-    VkSemaphore waitForReal = copyDoneSem_;
-    if (deliveredGen == 0) {
-        realPresent.waitSemaphoreCount = 1;
-        realPresent.pWaitSemaphores = &waitForReal;
-    } else {
-        // copyDoneSem_ was already waited on by gen[0], so realImg copy is guaranteed complete on queue
-        realPresent.waitSemaphoreCount = 0;
-        realPresent.pWaitSemaphores = nullptr;
-    }
+    realPresent.waitSemaphoreCount = 1;
+    realPresent.pWaitSemaphores = &slot.realReadySem;
     const VkResult finalRes = dev_->QueuePresentKHR(queue, &realPresent);
+
+    lastSubmittedSyncIdx_ = curIdx;
 
     // 4. Advance ring slots & temporal prior
     if (doGenerate) {
@@ -614,22 +770,14 @@ VkResult SwapchainContext::onQueuePresent(
     const float workMs = static_cast<float>(steadyNowNs() - tWorkStart) / 1e6f;
     emaGpuMs_ = (emaGpuMs_ <= 0.01f) ? workMs : (emaGpuMs_ * 0.85f + workMs * 0.15f);
 
-    SkyFgLiveStatus st{};
-    st.active = (deliveredGen > 0);
-    st.hdr = isHdr_;
-    st.compareMode = settings.compareMode;
-    st.width = static_cast<int>(width_);
-    st.height = static_cast<int>(height_);
-    st.flowScalePercent = settings.flowScalePercent;
-    st.activeMultiplier = deliveredGen + 1;
-    st.sourceFps = plan.estimatedSourceFps;
-    st.outputFps = plan.estimatedSourceFps * static_cast<float>(deliveredGen + 1);
-    st.gpuMs = emaGpuMs_;
-    st.policyName = (settings.policy == PacingPolicy::Adaptive) ? "adaptive" : "fixed";
-    st.gpuName = dev_->gpuName;
-    st.formatName = formatName_;
-    st.stateNote = (deliveredGen > 0) ? "generating" : "warmup";
-    store.publishStatus(st, nowNs);
+    updateWindowedFps(
+        steadyNowNs(),
+        deliveredGen,
+        doGenerate ? plan.genCount : 0,
+        acqFailed,
+        finalRes,
+        settings,
+        (deliveredGen > 0) ? "generating" : "warmup");
 
     return finalRes;
 }

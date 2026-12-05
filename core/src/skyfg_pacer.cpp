@@ -62,8 +62,9 @@ FramePlan FramePacer::planPresent(uint64_t nowNs, const SkyFgSettings& settings)
 
     if (settings.policy == PacingPolicy::Fixed) {
         desiredMult = std::clamp(settings.multiplier, 2, 4);
-        // Never waste GPU generating frames far above display refresh (e.g. 60fps game on 60Hz LCD)
-        while (desiredMult > 1 && srcFps * static_cast<float>(desiredMult - 1) >= maxHz * 0.96f) {
+        // Only step down in Fixed mode if an uncapped menu/loading screen is way above display Hz,
+        // avoiding 1x <-> 2x chatter when a game sits near 55-60 FPS on a 60Hz display.
+        while (desiredMult > 1 && srcFps * static_cast<float>(desiredMult - 1) >= maxHz * 1.25f) {
             desiredMult--;
         }
         activeMult_ = desiredMult;

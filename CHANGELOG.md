@@ -3,6 +3,15 @@
 All notable changes to **SkyFG** are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/).
 
+## [1.0.2] - 2026-12-05
+
+### Fixed (Critical AMD RADV / Steam Deck Rendering & Pacing Fixes)
+- **Strict Real-Frame GPU Synchronization (`realReadySem`)**: `realPresent` previously submitted with `waitSemaphoreCount = 0`, allowing AMDGPU/XWayland to flip half-rendered real frames and race ahead of generated frames (causing violent jitter and image corruption). `realPresent` now ALWAYS waits on a dedicated `realReadySem` chained strictly after the final generated frame (or estimate copy).
+- **4-Slot Vulkan Sync Ring (`FrameSyncSlot[4]`)**: Replaced single-slot semaphore reuse with a 4-slot semaphore/command-buffer/fence ring so WSI presentation never collides with an in-flight semaphore (`VUID-vkQueueSubmit-pSignalSemaphores-00067`).
+- **AMD RADV DCC-Safe Image Barriers**: Replaced `BOTTOM_OF_PIPE_BIT / 0` barriers on swapchain images with full `ALL_COMMANDS_BIT / MEMORY_WRITE_BIT -> TRANSFER_BIT / TRANSFER_READ_BIT` DCC flushes, `ALL_COMMANDS_BIT` wait stages on game semaphores, and `TRANSFER_BIT` execution-dependency-safe `UNDEFINED -> TRANSFER_DST_OPTIMAL` transitions on acquired `genImg` images. Uses zero-blit `vkCmdCopyImage` directly for `BGRA8_UNORM` / `RGBA8_UNORM` swapchains.
+- **FIFO Pacing by Default + Accurate 1s Windowed FPS Counter**: `Auto` present mode now prefers `VK_PRESENT_MODE_FIFO_KHR` so Gamescope/XWayland presents generated and real frames cleanly in order without uncapped 700 FPS `IMMEDIATE`/`MAILBOX` explosions, and live status reports true 1-second windowed `srcFps` / `outFps`.
+- **Built-in Source FPS Cap (`sourceFpsCap`) & Diagnostic Log (`~/.cache/skyfg/skyfg.log`)**: Added clean pre-FG game FPS limiter (`Выкл / 30 / 40 / 45 / 60 FPS`) in the Decky plugin + presets (`30→60`, `30→90`, `45→90`) so frame pacing works cleanly even when `DISABLE_GAMESCOPE_WSI=1` disconnects SteamOS QAM's limiter, plus automatic 1 Hz telemetry logging to `/home/deck/.cache/skyfg/skyfg.log`.
+
 ## [1.0.1] - 2026-12-05
 
 ### Fixed & Improved (Steam Deck Decky UI)

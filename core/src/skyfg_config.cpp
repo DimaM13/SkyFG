@@ -47,6 +47,24 @@ std::string defaultStatusFile() {
     return "skyfg_status.json";
 }
 
+std::string defaultLogFile() {
+    if (const char* envPath = std::getenv("SKYFG_LOG_FILE")) {
+        if (envPath[0] != '\0') return std::string(envPath);
+    }
+    if (const char* xdg = std::getenv("XDG_CACHE_HOME")) {
+        if (xdg[0] != '\0') return std::string(xdg) + "/skyfg/skyfg.log";
+    }
+    if (const char* home = std::getenv("HOME")) {
+        if (home[0] != '\0') return std::string(home) + "/.cache/skyfg/skyfg.log";
+    }
+#ifdef _WIN32
+    if (const char* local = std::getenv("LOCALAPPDATA")) {
+        if (local[0] != '\0') return std::string(local) + "\\skyfg\\skyfg.log";
+    }
+#endif
+    return "skyfg.log";
+}
+
 int64_t getFileMtime(const std::string& path) {
     struct stat st{};
     if (stat(path.c_str(), &st) != 0) return -1;
@@ -118,13 +136,17 @@ void clampSettings(SkyFgSettings& s) {
     s.flowScalePercent = std::clamp(s.flowScalePercent, 25, 100);
     s.hudProtect = std::clamp(s.hudProtect, 0.0f, 1.0f);
     s.maxRefreshHz = std::clamp(s.maxRefreshHz, 30, 360);
+    if (s.sourceFpsCap != 0) {
+        s.sourceFpsCap = std::clamp(s.sourceFpsCap, 20, 120);
+    }
 }
 
 } // namespace
 
 ConfigStore::ConfigStore()
     : configPath_(defaultConfigFile()),
-      statusPath_(defaultStatusFile()) {}
+      statusPath_(defaultStatusFile()),
+      logPath_(defaultLogFile()) {}
 
 void ConfigStore::setConfigPath(const std::string& path) {
     std::lock_guard<std::mutex> lock(mu_);
@@ -153,6 +175,7 @@ SkyFgSettings ConfigStore::parseJson(const std::string& text, const SkyFgSetting
     if (findJsonValue(text, "compareMode", raw)) s.compareMode = parseBool(raw, s.compareMode);
     if (findJsonValue(text, "allowHdr", raw)) s.allowHdr = parseBool(raw, s.allowHdr);
     if (findJsonValue(text, "maxRefreshHz", raw)) s.maxRefreshHz = parseInt(raw, s.maxRefreshHz);
+    if (findJsonValue(text, "sourceFpsCap", raw)) s.sourceFpsCap = parseInt(raw, s.sourceFpsCap);
     if (findJsonValue(text, "diagnostics", raw)) s.diagnostics = parseBool(raw, s.diagnostics);
     if (findJsonValue(text, "presentMode", raw)) {
         if (raw == "fifo") s.presentMode = PresentModePref::Fifo;
@@ -177,6 +200,7 @@ void ConfigStore::applyEnvOverrides(SkyFgSettings& s) {
     if (const char* v = std::getenv("SKYFG_HUD_PROTECT")) s.hudProtect = parseFloat(v, s.hudProtect);
     if (const char* v = std::getenv("SKYFG_COMPARE")) s.compareMode = parseBool(v, s.compareMode);
     if (const char* v = std::getenv("SKYFG_MAX_HZ")) s.maxRefreshHz = parseInt(v, s.maxRefreshHz);
+    if (const char* v = std::getenv("SKYFG_FPS_CAP")) s.sourceFpsCap = parseInt(v, s.sourceFpsCap);
     if (const char* v = std::getenv("SKYFG_DIAGNOSTICS")) s.diagnostics = parseBool(v, s.diagnostics);
     clampSettings(s);
 }
@@ -260,6 +284,20 @@ void ConfigStore::publishStatus(const SkyFgLiveStatus& st, uint64_t nowNs, bool 
     out.close();
     std::remove(statusPath_.c_str());
     std::rename(tmpPath.c_str(), statusPath_.c_str());
+}
+
+void ConfigStore::logLine(const std::string& line, bool truncateFirst) {
+    std::lock_guard<std::mutex> lock(mu_);
+    const bool trunc = truncateFirst || !logInitialized_;
+    std::ofstream out(logPath_, trunc ? std::ios::trunc : std::ios::app);
+    if (!out.is_open()) return;
+    logInitialized_ = true;
+    out << line << "\n";
+    out.flush();
+}
+
+std::string ConfigStore::logPath() const {
+    return logPath_;
 }
 
 } // namespace skyfg

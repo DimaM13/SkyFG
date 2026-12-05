@@ -44,6 +44,7 @@ if [[ -z "${SKYFG_CONFIG:-}" ]]; then
     fi
 fi
 export SKYFG_STATUS_FILE="${SKYFG_STATUS_FILE:-${SKYFG_CACHE_DIR}/status.json}"
+export SKYFG_LOG_FILE="${SKYFG_LOG_FILE:-${SKYFG_CACHE_DIR}/skyfg.log}"
 
 # 5. Low-latency Proton DXVK / VKD3D queue depth (keeps input lag minimal with frame generation)
 if [[ "${SKYFG_ANTI_LAG:-1}" == "1" ]]; then

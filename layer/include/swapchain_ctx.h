@@ -17,11 +17,9 @@ namespace skyfg::layer {
 /**
  * Per-swapchain SkyFG runtime context.
  *
- * Owns:
- *  - Expanded swapchain image list & format/HDR classification
- *  - Private 2-slot VRAM ring textures (prev/curr) + RGBA16F output texture
- *  - Zero-copy SkyFgEngine instance on the game's own VkDevice
- *  - Per-swapchain FramePacer, command buffers, semaphores, and batch fence
+ * Uses a 4-slot Vulkan synchronization ring (separate command buffers, fences,
+ * acquire/estimate/chain/present semaphores per in-flight batch) so WSI NEVER
+ * collides with an in-use semaphore on Mesa RADV / Linux DRM syncobj!
  */
 class SwapchainContext {
 public:
@@ -29,6 +27,8 @@ public:
         std::shared_ptr<DeviceData> dev,
         VkSwapchainKHR swapchain,
         const VkSwapchainCreateInfoKHR& createInfo,
+        VkPresentModeKHR origPresentMode,
+        uint32_t origMinImages,
         bool canExpandPresent);
     ~SwapchainContext();
 
@@ -43,12 +43,25 @@ public:
         uint32_t swapchainPosInBatch);
 
 private:
+    static constexpr int kSyncSlots = 4;
+
     struct PrivateTex {
         VkImage image = VK_NULL_HANDLE;
         VkDeviceMemory memory = VK_NULL_HANDLE;
         VkImageView view = VK_NULL_HANDLE;
         VkFormat format = VK_FORMAT_UNDEFINED;
         VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    };
+
+    struct FrameSyncSlot {
+        VkCommandBuffer cmdEstimate = VK_NULL_HANDLE;
+        VkCommandBuffer cmdGen[3]{};
+        VkFence batchFence = VK_NULL_HANDLE;
+        VkSemaphore estDoneSem = VK_NULL_HANDLE;
+        VkSemaphore realReadySem = VK_NULL_HANDLE;
+        VkSemaphore acquireSem[3]{};
+        VkSemaphore genDoneSem[3]{};
+        VkSemaphore genChainSem[3]{};
     };
 
     bool createPrivateTex(VkFormat fmt, VkImageUsageFlags usage, PrivateTex& out);
@@ -67,30 +80,34 @@ private:
         VkCommandBuffer cmd,
         VkImage srcImg, VkFormat srcFmt,
         VkImage dstImg, VkFormat dstFmt);
-    void paceUntil(uint64_t deadlineNs);
+    void paceUntil(uint64_t deadlineNs, uint64_t maxWaitNs = 35'000'000ULL);
+    void updateWindowedFps(uint64_t nowNs, int deliveredGen, int plannedGen, bool acquireFailed,
+                           VkResult presentRes, const SkyFgSettings& settings, const char* stateNote);
 
     std::mutex mu_;
     std::shared_ptr<DeviceData> dev_;
     VkSwapchainKHR swapchain_ = VK_NULL_HANDLE;
     VkFormat swapchainFormat_ = VK_FORMAT_UNDEFINED;
     VkColorSpaceKHR colorSpace_ = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    VkPresentModeKHR origPresentMode_ = VK_PRESENT_MODE_FIFO_KHR;
+    VkPresentModeKHR actualPresentMode_ = VK_PRESENT_MODE_FIFO_KHR;
+    uint32_t origMinImages_ = 2;
     uint32_t width_ = 0;
     uint32_t height_ = 0;
     bool canExpandPresent_ = false;
     bool isHdr_ = false;
-    int transferMode_ = 0; // 0 = sRGB/Gamma UNORM, 1 = Linear FP16, 2 = PQ HDR10
-    int colorMatrix_ = 0;  // 0 = BT.709, 1 = BT.2020
+    int transferMode_ = 0;
+    int colorMatrix_ = 0;
     std::string formatName_;
 
     std::vector<VkImage> swapchainImages_;
+    int maxGenCapacity_ = 0;
+
     uint32_t queueFamily_ = UINT32_MAX;
     VkCommandPool cmdPool_ = VK_NULL_HANDLE;
-    VkCommandBuffer cmdEstimate_ = VK_NULL_HANDLE;
-    VkCommandBuffer cmdGen_[3]{};
-    VkFence batchFence_ = VK_NULL_HANDLE;
-    VkSemaphore copyDoneSem_ = VK_NULL_HANDLE;
-    VkSemaphore acquireSem_[3]{};
-    VkSemaphore genDoneSem_[3]{};
+    FrameSyncSlot syncSlots_[kSyncSlots]{};
+    int syncIdx_ = 0;
+    int lastSubmittedSyncIdx_ = -1;
 
     PrivateTex ringTex_[2]{};
     PrivateTex genOutTex_{};
@@ -103,7 +120,17 @@ private:
     int activeFlowScale_ = 0;
     bool resourcesReady_ = false;
     bool permanentlyDisabled_ = false;
+
+    // Accurate 1-second windowed FPS & diagnostics telemetry
+    uint64_t windowStartNs_ = 0;
+    uint32_t winRealFrames_ = 0;
+    uint32_t winGenFrames_ = 0;
+    uint32_t winPlannedGen_ = 0;
+    uint32_t winAcqFails_ = 0;
+    float measuredSrcFps_ = 0.0f;
+    float measuredOutFps_ = 0.0f;
     float emaGpuMs_ = 0.0f;
+    uint64_t lastCapAnchorNs_ = 0;
 };
 
 } // namespace skyfg::layer

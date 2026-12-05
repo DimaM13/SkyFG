@@ -78,7 +78,8 @@ void testConfigAndPacer() {
         "compareMode": true,
         "allowHdr": true,
         "presentMode": "fifo",
-        "maxRefreshHz": 90
+        "maxRefreshHz": 90,
+        "sourceFpsCap": 45
     })";
     const SkyFgSettings s = ConfigStore::parseJson(json);
     CHECK(s.enabled, "enabled");
@@ -89,6 +90,7 @@ void testConfigAndPacer() {
     CHECK(std::abs(s.hudProtect - 0.9f) < 1e-4f, "hudProtect");
     CHECK(s.compareMode, "compareMode");
     CHECK(s.presentMode == PresentModePref::Fifo, "presentMode fifo");
+    CHECK(s.sourceFpsCap == 45, "sourceFpsCap");
     std::printf("[1] ConfigStore JSON parsing & clamping: PASS\n");
 
     // 2. FramePacer warm-up, fixed 2x/3x, discontinuity, and adaptive hysteresis
@@ -152,7 +154,7 @@ void testLayerAbi(const char* layerPath) {
     verFn = reinterpret_cast<VersionFn>(dlsym(mod, "skyfg_layer_version"));
     negFn = reinterpret_cast<NegotiateFn>(dlsym(mod, "vkNegotiateLoaderLayerInterfaceVersion"));
 #endif
-    CHECK(verFn != nullptr && std::strcmp(verFn(), SKYFG_VERSION_STR) == 0, "skyfg_layer_version == 1.0.0");
+    CHECK(verFn != nullptr && std::strcmp(verFn(), SKYFG_VERSION_STR) == 0, "skyfg_layer_version matches SKYFG_VERSION_STR");
     CHECK(negFn != nullptr, "vkNegotiateLoaderLayerInterfaceVersion exported");
 
     VkNegotiateLayerInterface ni{};

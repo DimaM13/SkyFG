@@ -29,6 +29,7 @@ interface SkyFgConfig {
   allowHdr: boolean;
   presentMode: 'auto' | 'fifo' | 'mailbox' | 'immediate';
   maxRefreshHz: number;
+  sourceFpsCap: number;
   diagnostics: boolean;
 }
 
@@ -54,6 +55,7 @@ interface EnvStatus {
   version: string;
   layerInstalled: boolean;
   layerPath: string;
+  logPath?: string;
   launcherInstalled: boolean;
   bundledReady: boolean;
   needsUpdate: boolean;
@@ -93,7 +95,7 @@ const STATE_LABELS: Record<string, string> = {
 
 const PRESET_MAP: Record<string, { label: string; patch: Partial<SkyFgConfig> }> = {
   deck60: {
-    label: 'Steam Deck 60 FPS (2x)',
+    label: 'Steam Deck 60 FPS (30→60)',
     patch: {
       enabled: true,
       policy: 'fixed',
@@ -101,10 +103,12 @@ const PRESET_MAP: Record<string, { label: string; patch: Partial<SkyFgConfig> }>
       flowScalePercent: 75,
       hudProtect: 0.85,
       maxRefreshHz: 60,
+      sourceFpsCap: 30,
+      presentMode: 'fifo',
     },
   },
   oled90: {
-    label: 'Deck OLED 90 FPS (3x)',
+    label: 'Deck OLED 90 FPS (30→90)',
     patch: {
       enabled: true,
       policy: 'fixed',
@@ -112,16 +116,34 @@ const PRESET_MAP: Record<string, { label: string; patch: Partial<SkyFgConfig> }>
       flowScalePercent: 65,
       hudProtect: 0.85,
       maxRefreshHz: 90,
+      sourceFpsCap: 30,
+      presentMode: 'fifo',
+    },
+  },
+  oled45: {
+    label: 'Deck OLED 90 FPS (45→90)',
+    patch: {
+      enabled: true,
+      policy: 'fixed',
+      multiplier: 2,
+      flowScalePercent: 75,
+      hudProtect: 0.85,
+      maxRefreshHz: 90,
+      sourceFpsCap: 45,
+      presentMode: 'fifo',
     },
   },
   fast15w: {
-    label: '15W Быстрый (2x • 50%)',
+    label: '15W Быстрый (30→60 • 50%)',
     patch: {
       enabled: true,
       policy: 'fixed',
       multiplier: 2,
       flowScalePercent: 50,
       hudProtect: 0.85,
+      maxRefreshHz: 60,
+      sourceFpsCap: 30,
+      presentMode: 'fifo',
     },
   },
   adapt60: {
@@ -132,6 +154,9 @@ const PRESET_MAP: Record<string, { label: string; patch: Partial<SkyFgConfig> }>
       adaptiveTargetFps: 60,
       flowScalePercent: 70,
       hudProtect: 0.85,
+      maxRefreshHz: 60,
+      sourceFpsCap: 0,
+      presentMode: 'fifo',
     },
   },
   adapt90: {
@@ -143,6 +168,8 @@ const PRESET_MAP: Record<string, { label: string; patch: Partial<SkyFgConfig> }>
       flowScalePercent: 65,
       hudProtect: 0.85,
       maxRefreshHz: 90,
+      sourceFpsCap: 0,
+      presentMode: 'fifo',
     },
   },
 };
@@ -466,7 +493,7 @@ const Content: React.FC = () => {
   return (
     <>
       {/* 1. Live Status Card (strictly 100% box-sizing, zero horizontal overflow) */}
-      <PanelSection title={`SkyFG v${env?.version || '1.0.1'}`}>
+      <PanelSection title={`SkyFG v${env?.version || '1.0.2'}`}>
         <PanelSectionRow>
           <div
             style={{
@@ -599,6 +626,22 @@ const Content: React.FC = () => {
         )}
 
         <PanelSectionRow>
+          <DropdownItem
+            label="Лимит FPS игры"
+            description="Лок до генерации (лимит SteamOS лучше выключить)"
+            rgOptions={[
+              { data: 0, label: 'Выкл (как в игре)' },
+              { data: 30, label: '30 FPS → 60 / 90' },
+              { data: 40, label: '40 FPS → 80' },
+              { data: 45, label: '45 FPS → 90 (OLED)' },
+              { data: 60, label: '60 FPS → 120' },
+            ]}
+            selectedOption={cfg.sourceFpsCap ?? 0}
+            onChange={(opt) => update({ sourceFpsCap: Number(opt.data) })}
+          />
+        </PanelSectionRow>
+
+        <PanelSectionRow>
           <SliderField
             label="Flow Scale (%)"
             description="75% баланс • 50% быстрее на 15W"
@@ -664,7 +707,7 @@ const Content: React.FC = () => {
             label="Вывод (VSync)"
             description="Нужен перезапуск игры"
             rgOptions={[
-              { data: 'auto', label: 'Авто' },
+              { data: 'auto', label: 'Авто (FIFO)' },
               { data: 'fifo', label: 'FIFO (ровный)' },
               { data: 'mailbox', label: 'Mailbox' },
               { data: 'immediate', label: 'Immediate' },
@@ -729,6 +772,21 @@ const Content: React.FC = () => {
             </ButtonItem>
           </PanelSectionRow>
         ) : null}
+
+        <PanelSectionRow>
+          <div
+            style={{
+              width: '100%',
+              boxSizing: 'border-box',
+              fontSize: '10px',
+              opacity: 0.72,
+              wordBreak: 'break-all',
+              lineHeight: 1.35,
+            }}
+          >
+            Лог слоя: <span style={{ fontFamily: 'monospace' }}>{env?.logPath || '/home/deck/.cache/skyfg/skyfg.log'}</span>
+          </div>
+        </PanelSectionRow>
       </PanelSection>
     </>
   );
