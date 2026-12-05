@@ -493,7 +493,7 @@ const Content: React.FC = () => {
   return (
     <>
       {/* 1. Live Status Card (strictly 100% box-sizing, zero horizontal overflow) */}
-      <PanelSection title={`SkyFG v${env?.version || '1.0.3'}`}>
+      <PanelSection title={`SkyFG v${env?.version || '1.0.4'}`}>
         <PanelSectionRow>
           <div
             style={{

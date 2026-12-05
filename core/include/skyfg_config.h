@@ -7,8 +7,8 @@
 
 #define SKYFG_VERSION_MAJOR 1
 #define SKYFG_VERSION_MINOR 0
-#define SKYFG_VERSION_PATCH 3
-#define SKYFG_VERSION_STR   "1.0.3"
+#define SKYFG_VERSION_PATCH 4
+#define SKYFG_VERSION_STR   "1.0.4"
 
 namespace skyfg {
 

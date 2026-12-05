@@ -1,6 +1,6 @@
 {
   "name": "skyfg-decky",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "SkyFG Decky Loader UI for Steam Deck & SteamOS",
   "type": "module",
   "scripts": {

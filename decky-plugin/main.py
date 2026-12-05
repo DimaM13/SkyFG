@@ -9,7 +9,7 @@ import subprocess
 from pathlib import Path
 from typing import Any, Dict
 
-SKYFG_VERSION = "1.0.3"
+SKYFG_VERSION = "1.0.4"
 
 DEFAULT_CONFIG: Dict[str, Any] = {
     "enabled": True,

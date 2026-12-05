@@ -3,6 +3,16 @@
 All notable changes to **SkyFG** are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/).
 
+## [1.0.4] - 2026-12-05
+
+### Fixed (Critical Launch Deadlock Fix + Safe Single-Thread VBlank Pacing)
+- **Fixed Infinite Game Launch Hang from `v1.0.3`**:
+  - Removed the `v1.0.3` `vkQueueSubmit` / `vkDeviceWaitIdle` non-recursive mutex hooks (which deadlocked when Steam Overlay / MangoHud re-entered `vkQueueSubmit`) and removed the foreign-thread `presentThread_` (which raced with `vkAcquireNextImageKHR` on Mesa X11/XWayland WSI).
+  - Restored the proven zero-hang minimal Vulkan hook surface from `v1.0.2` plus null-safe `dispatchKey()` lookup.
+- **Same-Thread GPU-Synced VBlank Pacing (Active on FIFO Too)**:
+  - Waits for GPU completion (`slot.batchFence`) and enforces a full VBlank separation (`gap ≈ 16.6 ms` at 60 Hz, `11.1 ms` at 90 Hz) between `genPresent` and `realPresent` even in `FIFO` mode so Gamescope/XWayland displays every generated frame instead of overwriting it 0.1 ms later.
+- **Retained Steam Deck 15W APU `50%` Flow Scale Default** and real `gpu=` + `gap=` logging in `~/.cache/skyfg/skyfg.log`.
+
 ## [1.0.3] - 2026-12-05
 
 ### Fixed (Real-Hardware Frame Delivery Pacing & Steam Deck Performance)

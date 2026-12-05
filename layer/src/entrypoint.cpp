@@ -4,7 +4,6 @@
 #include <algorithm>
 #include <cstring>
 #include <memory>
-#include <mutex>
 #include <vector>
 
 #include <vulkan/vk_layer.h>
@@ -164,10 +163,6 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_CreateDevice(
     loadDevFn(nextGdpa, d, "vkEndCommandBuffer", devData->EndCommandBuffer);
     loadDevFn(nextGdpa, d, "vkResetCommandBuffer", devData->ResetCommandBuffer);
     loadDevFn(nextGdpa, d, "vkQueueSubmit", devData->QueueSubmit);
-    loadDevFn(nextGdpa, d, "vkQueueSubmit2", devData->QueueSubmit2);
-    loadDevFn(nextGdpa, d, "vkQueueSubmit2KHR", devData->QueueSubmit2KHR);
-    loadDevFn(nextGdpa, d, "vkQueueWaitIdle", devData->QueueWaitIdle);
-    loadDevFn(nextGdpa, d, "vkQueueBindSparse", devData->QueueBindSparse);
     loadDevFn(nextGdpa, d, "vkCreateSemaphore", devData->CreateSemaphore);
     loadDevFn(nextGdpa, d, "vkDestroySemaphore", devData->DestroySemaphore);
     loadDevFn(nextGdpa, d, "vkCreateFence", devData->CreateFence);
@@ -222,25 +217,12 @@ VKAPI_ATTR void VKAPI_CALL hook_DestroyDevice(
     VkDevice device,
     const VkAllocationCallbacks* pAllocator) {
     if (device == VK_NULL_HANDLE) return;
-    // Drain & destroy any lingering swapchain contexts before destroying the VkDevice
-    for (auto& ctx : LayerRegistry::get().swapchainsForDevice(device)) {
-        ctx->destroy();
-    }
     auto devData = LayerRegistry::get().findDevice(device);
     LayerRegistry::get().untrackQueuesForDevice(device);
     LayerRegistry::get().removeDevice(device);
     if (devData && devData->DestroyDevice) {
         devData->DestroyDevice(device, pAllocator);
     }
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL hook_DeviceWaitIdle(VkDevice device) {
-    for (auto& ctx : LayerRegistry::get().swapchainsForDevice(device)) {
-        ctx->drainPresentThread(true);
-    }
-    auto devData = LayerRegistry::get().findDevice(device);
-    if (!devData || !devData->DeviceWaitIdle) return VK_ERROR_DEVICE_LOST;
-    return devData->DeviceWaitIdle(device);
 }
 
 VKAPI_ATTR void VKAPI_CALL hook_GetDeviceQueue(
@@ -268,64 +250,6 @@ VKAPI_ATTR void VKAPI_CALL hook_GetDeviceQueue2(
     }
 }
 
-// Per-VkQueue external-synchronization wrappers so SkyFG's async present pacing thread
-// NEVER races with game vkQueueSubmit / vkQueueWaitIdle / vkQueueBindSparse calls!
-VKAPI_ATTR VkResult VKAPI_CALL hook_QueueSubmit(
-    VkQueue queue,
-    uint32_t submitCount,
-    const VkSubmitInfo* pSubmits,
-    VkFence fence) {
-    auto devData = LayerRegistry::get().findDevice(queue);
-    if (!devData || !devData->QueueSubmit) return VK_ERROR_DEVICE_LOST;
-    auto qMu = LayerRegistry::get().queueMutex(queue);
-    std::lock_guard<std::mutex> lk(*qMu);
-    return devData->QueueSubmit(queue, submitCount, pSubmits, fence);
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL hook_QueueSubmit2(
-    VkQueue queue,
-    uint32_t submitCount,
-    const VkSubmitInfo2* pSubmits,
-    VkFence fence) {
-    auto devData = LayerRegistry::get().findDevice(queue);
-    if (!devData || !devData->QueueSubmit2) return VK_ERROR_DEVICE_LOST;
-    auto qMu = LayerRegistry::get().queueMutex(queue);
-    std::lock_guard<std::mutex> lk(*qMu);
-    return devData->QueueSubmit2(queue, submitCount, pSubmits, fence);
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL hook_QueueSubmit2KHR(
-    VkQueue queue,
-    uint32_t submitCount,
-    const VkSubmitInfo2KHR* pSubmits,
-    VkFence fence) {
-    auto devData = LayerRegistry::get().findDevice(queue);
-    if (!devData || !devData->QueueSubmit2KHR) return VK_ERROR_DEVICE_LOST;
-    auto qMu = LayerRegistry::get().queueMutex(queue);
-    std::lock_guard<std::mutex> lk(*qMu);
-    return devData->QueueSubmit2KHR(queue, submitCount, pSubmits, fence);
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL hook_QueueWaitIdle(VkQueue queue) {
-    auto devData = LayerRegistry::get().findDevice(queue);
-    if (!devData || !devData->QueueWaitIdle) return VK_ERROR_DEVICE_LOST;
-    auto qMu = LayerRegistry::get().queueMutex(queue);
-    std::lock_guard<std::mutex> lk(*qMu);
-    return devData->QueueWaitIdle(queue);
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL hook_QueueBindSparse(
-    VkQueue queue,
-    uint32_t bindInfoCount,
-    const VkBindSparseInfo* pBindInfo,
-    VkFence fence) {
-    auto devData = LayerRegistry::get().findDevice(queue);
-    if (!devData || !devData->QueueBindSparse) return VK_ERROR_DEVICE_LOST;
-    auto qMu = LayerRegistry::get().queueMutex(queue);
-    std::lock_guard<std::mutex> lk(*qMu);
-    return devData->QueueBindSparse(queue, bindInfoCount, pBindInfo, fence);
-}
-
 VKAPI_ATTR VkResult VKAPI_CALL hook_CreateSwapchainKHR(
     VkDevice device,
     const VkSwapchainCreateInfoKHR* pCreateInfo,
@@ -333,13 +257,6 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_CreateSwapchainKHR(
     VkSwapchainKHR* pSwapchain) {
     auto devData = LayerRegistry::get().findDevice(device);
     if (!devData || !devData->CreateSwapchainKHR) return VK_ERROR_INITIALIZATION_FAILED;
-
-    // Drain any old swapchain being replaced before creating the new swapchain
-    if (pCreateInfo && pCreateInfo->oldSwapchain != VK_NULL_HANDLE) {
-        if (auto oldCtx = LayerRegistry::get().findSwapchain(pCreateInfo->oldSwapchain)) {
-            oldCtx->drainPresentThread(true);
-        }
-    }
 
     VkSwapchainCreateInfoKHR modInfo = *pCreateInfo;
     bool canExpand = false;
@@ -364,8 +281,6 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_CreateSwapchainKHR(
         }
     }
 
-    // Prefer FIFO in Auto/Fifo mode for tear-free presentation; our async pacing thread
-    // ensures generated & real frames are spaced evenly across consecutive VBlanks.
     const VkPresentModeKHR origPresentMode = pCreateInfo->presentMode;
     if (devData->instanceData && devData->instanceData->GetPhysicalDeviceSurfacePresentModesKHR) {
         uint32_t pmCount = 0;
@@ -391,7 +306,7 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_CreateSwapchainKHR(
     auto ctx = std::make_shared<SwapchainContext>(
         devData, *pSwapchain, modInfo, origPresentMode, pCreateInfo->minImageCount, canExpand);
     ctx->init(settings, devData->defaultGraphicsFamily);
-    LayerRegistry::get().addSwapchain(*pSwapchain, device, std::move(ctx));
+    LayerRegistry::get().addSwapchain(*pSwapchain, std::move(ctx));
     return VK_SUCCESS;
 }
 
@@ -413,10 +328,7 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_QueuePresentKHR(
     const VkPresentInfoKHR* pPresentInfo) {
     if (!pPresentInfo || pPresentInfo->swapchainCount == 0) {
         auto devData = LayerRegistry::get().findDevice(queue);
-        if (!devData || !devData->QueuePresentKHR) return VK_SUCCESS;
-        auto qMu = LayerRegistry::get().queueMutex(queue);
-        std::lock_guard<std::mutex> lk(*qMu);
-        return devData->QueuePresentKHR(queue, pPresentInfo);
+        return (devData && devData->QueuePresentKHR) ? devData->QueuePresentKHR(queue, pPresentInfo) : VK_SUCCESS;
     }
 
     QueueInfo qi{};
@@ -432,10 +344,7 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_QueuePresentKHR(
         }
     }
 
-    if (!devData || !devData->QueuePresentKHR) return VK_ERROR_DEVICE_LOST;
-    auto qMu = LayerRegistry::get().queueMutex(queue);
-    std::lock_guard<std::mutex> lk(*qMu);
-    return devData->QueuePresentKHR(queue, pPresentInfo);
+    return (devData && devData->QueuePresentKHR) ? devData->QueuePresentKHR(queue, pPresentInfo) : VK_ERROR_DEVICE_LOST;
 }
 
 } // namespace
@@ -454,27 +363,15 @@ SKYFG_LAYER_EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(
     if (!pName) return nullptr;
     if (std::strcmp(pName, "vkGetDeviceProcAddr") == 0) return reinterpret_cast<PFN_vkVoidFunction>(vkGetDeviceProcAddr);
     if (std::strcmp(pName, "vkDestroyDevice") == 0) return reinterpret_cast<PFN_vkVoidFunction>(skyfg::layer::hook_DestroyDevice);
-    if (std::strcmp(pName, "vkDeviceWaitIdle") == 0) return reinterpret_cast<PFN_vkVoidFunction>(skyfg::layer::hook_DeviceWaitIdle);
     if (std::strcmp(pName, "vkGetDeviceQueue") == 0) return reinterpret_cast<PFN_vkVoidFunction>(skyfg::layer::hook_GetDeviceQueue);
     if (std::strcmp(pName, "vkGetDeviceQueue2") == 0) return reinterpret_cast<PFN_vkVoidFunction>(skyfg::layer::hook_GetDeviceQueue2);
-    if (std::strcmp(pName, "vkQueueSubmit") == 0) return reinterpret_cast<PFN_vkVoidFunction>(skyfg::layer::hook_QueueSubmit);
-    if (std::strcmp(pName, "vkQueueWaitIdle") == 0) return reinterpret_cast<PFN_vkVoidFunction>(skyfg::layer::hook_QueueWaitIdle);
-    if (std::strcmp(pName, "vkQueueBindSparse") == 0) return reinterpret_cast<PFN_vkVoidFunction>(skyfg::layer::hook_QueueBindSparse);
     if (std::strcmp(pName, "vkCreateSwapchainKHR") == 0) return reinterpret_cast<PFN_vkVoidFunction>(skyfg::layer::hook_CreateSwapchainKHR);
     if (std::strcmp(pName, "vkDestroySwapchainKHR") == 0) return reinterpret_cast<PFN_vkVoidFunction>(skyfg::layer::hook_DestroySwapchainKHR);
     if (std::strcmp(pName, "vkQueuePresentKHR") == 0) return reinterpret_cast<PFN_vkVoidFunction>(skyfg::layer::hook_QueuePresentKHR);
 
     auto devData = skyfg::layer::LayerRegistry::get().findDevice(device);
-    if (devData) {
-        if (std::strcmp(pName, "vkQueueSubmit2") == 0 && devData->QueueSubmit2) {
-            return reinterpret_cast<PFN_vkVoidFunction>(skyfg::layer::hook_QueueSubmit2);
-        }
-        if (std::strcmp(pName, "vkQueueSubmit2KHR") == 0 && devData->QueueSubmit2KHR) {
-            return reinterpret_cast<PFN_vkVoidFunction>(skyfg::layer::hook_QueueSubmit2KHR);
-        }
-        if (devData->nextGdpa) {
-            return devData->nextGdpa(device, pName);
-        }
+    if (devData && devData->nextGdpa) {
+        return devData->nextGdpa(device, pName);
     }
     return nullptr;
 }
@@ -489,12 +386,8 @@ SKYFG_LAYER_EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAdd
     if (std::strcmp(pName, "vkDestroyInstance") == 0) return reinterpret_cast<PFN_vkVoidFunction>(skyfg::layer::hook_DestroyInstance);
     if (std::strcmp(pName, "vkCreateDevice") == 0) return reinterpret_cast<PFN_vkVoidFunction>(skyfg::layer::hook_CreateDevice);
     if (std::strcmp(pName, "vkDestroyDevice") == 0) return reinterpret_cast<PFN_vkVoidFunction>(skyfg::layer::hook_DestroyDevice);
-    if (std::strcmp(pName, "vkDeviceWaitIdle") == 0) return reinterpret_cast<PFN_vkVoidFunction>(skyfg::layer::hook_DeviceWaitIdle);
     if (std::strcmp(pName, "vkGetDeviceQueue") == 0) return reinterpret_cast<PFN_vkVoidFunction>(skyfg::layer::hook_GetDeviceQueue);
     if (std::strcmp(pName, "vkGetDeviceQueue2") == 0) return reinterpret_cast<PFN_vkVoidFunction>(skyfg::layer::hook_GetDeviceQueue2);
-    if (std::strcmp(pName, "vkQueueSubmit") == 0) return reinterpret_cast<PFN_vkVoidFunction>(skyfg::layer::hook_QueueSubmit);
-    if (std::strcmp(pName, "vkQueueWaitIdle") == 0) return reinterpret_cast<PFN_vkVoidFunction>(skyfg::layer::hook_QueueWaitIdle);
-    if (std::strcmp(pName, "vkQueueBindSparse") == 0) return reinterpret_cast<PFN_vkVoidFunction>(skyfg::layer::hook_QueueBindSparse);
     if (std::strcmp(pName, "vkCreateSwapchainKHR") == 0) return reinterpret_cast<PFN_vkVoidFunction>(skyfg::layer::hook_CreateSwapchainKHR);
     if (std::strcmp(pName, "vkDestroySwapchainKHR") == 0) return reinterpret_cast<PFN_vkVoidFunction>(skyfg::layer::hook_DestroySwapchainKHR);
     if (std::strcmp(pName, "vkQueuePresentKHR") == 0) return reinterpret_cast<PFN_vkVoidFunction>(skyfg::layer::hook_QueuePresentKHR);

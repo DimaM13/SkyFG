@@ -5,12 +5,9 @@
 #include "skyfg_engine.h"
 #include "skyfg_pacer.h"
 
-#include <atomic>
-#include <condition_variable>
 #include <cstdint>
 #include <mutex>
 #include <string>
-#include <thread>
 #include <vector>
 
 #include <vulkan/vulkan.h>
@@ -18,15 +15,11 @@
 namespace skyfg::layer {
 
 /**
- * Per-swapchain SkyFG runtime context.
+ * Per-swapchain SkyFG runtime context (v1.0.4).
  *
- * v1.0.3 Architecture:
- *  - 4-slot Vulkan synchronization ring (separate cmdBufs, fences, acquire/est/chain/present sems)
- *    so WSI NEVER collides with an in-flight semaphore on Mesa RADV / Linux DRM syncobj.
- *  - Dedicated Async Present Pacing Thread (`presentThread_`) with per-VkQueue mutex protection:
- *    delivers [gen0, ..., real] spaced evenly across display VBlanks (e.g. 16.67ms for 30->60,
- *    11.11ms for 30->90 / 45->90) WITHOUT stalling the game's render thread and WITHOUT
- *    Gamescope/XWayland overwriting genImg with back-to-back QueuePresentKHR calls!
+ * Strictly single-threaded WSI operations (100% Vulkan spec compliant with Mesa X11/XWayland,
+ * Gamescope, Steam Overlay, and MangoHud — zero foreign-thread swapchain races or deadlocks!),
+ * with 4-slot Vulkan sync ring and GPU-ready VBlank spacing between generated and real frames.
  */
 class SwapchainContext {
 public:
@@ -40,7 +33,6 @@ public:
     ~SwapchainContext();
 
     bool init(const SkyFgSettings& initialSettings, uint32_t queueFamily);
-    void drainPresentThread(bool abortSleep = false);
     void destroy();
 
     VkResult onQueuePresent(
@@ -72,23 +64,9 @@ private:
         VkSemaphore genChainSem[3]{};
     };
 
-    struct PendingPresentBatch {
-        VkQueue queue = VK_NULL_HANDLE;
-        std::shared_ptr<std::mutex> queueMu;
-        VkFence batchFence = VK_NULL_HANDLE;
-        uint64_t submitNs = 0;
-        uint64_t slotIntervalNs = 16'666'667ULL;
-        int count = 0; // 1..4: [gen0..gen(n-1), real]
-        uint32_t imageIndices[4]{};
-        VkSemaphore waitSems[4]{};
-    };
-
     bool createPrivateTex(VkFormat fmt, VkImageUsageFlags usage, PrivateTex& out);
     void destroyPrivateTex(PrivateTex& t);
     bool ensureEngine(const SkyFgSettings& settings, uint32_t queueFamily);
-    void startPresentThreadLocked();
-    void stopPresentThreadLocked();
-    void presentThreadLoop();
     void recordTransition(
         VkCommandBuffer cmd,
         VkImage img,
@@ -102,7 +80,7 @@ private:
         VkCommandBuffer cmd,
         VkImage srcImg, VkFormat srcFmt,
         VkImage dstImg, VkFormat dstFmt);
-    void paceUntil(uint64_t deadlineNs, uint64_t maxWaitNs = 45'000'000ULL);
+    void paceUntil(uint64_t deadlineNs, uint64_t maxWaitNs = 35'000'000ULL);
     void updateWindowedFps(uint64_t nowNs, int deliveredGen, int plannedGen, bool acquireFailed,
                            VkResult presentRes, const SkyFgSettings& settings, const char* stateNote);
 
@@ -143,23 +121,7 @@ private:
     bool resourcesReady_ = false;
     bool permanentlyDisabled_ = false;
 
-    // Async Present Pacing Thread state (strict lock order: mu_ -> presentMu_; presentThread NEVER locks mu_)
-    std::thread presentThread_;
-    std::mutex presentMu_;
-    std::condition_variable presentCv_;
-    std::condition_variable presentDoneCv_;
-    bool presentThreadRunning_ = false;
-    bool stopPresentThread_ = false;
-    bool abortPresentSleep_ = false;
-    bool hasPendingBatch_ = false;
-    bool presentBusy_ = false;
-    PendingPresentBatch pendingBatch_{};
-    uint64_t lastPresentSentNs_ = 0;
-    VkResult lastAsyncPresentRes_ = VK_SUCCESS;
-    float asyncEmaGpuMs_ = 0.0f;
-    float asyncEmaGapMs_ = 0.0f;
-
-    // Accurate 1-second windowed FPS & diagnostics telemetry
+    // Accurate 1-second windowed FPS & real GPU / delivery-gap telemetry
     uint64_t windowStartNs_ = 0;
     uint32_t winRealFrames_ = 0;
     uint32_t winGenFrames_ = 0;

@@ -102,158 +102,6 @@ SwapchainContext::~SwapchainContext() {
     destroy();
 }
 
-void SwapchainContext::startPresentThreadLocked() {
-    if (presentThreadRunning_) return;
-    {
-        std::lock_guard<std::mutex> plk(presentMu_);
-        stopPresentThread_ = false;
-        abortPresentSleep_ = false;
-        hasPendingBatch_ = false;
-        presentBusy_ = false;
-        lastPresentSentNs_ = 0;
-        lastAsyncPresentRes_ = VK_SUCCESS;
-    }
-    presentThreadRunning_ = true;
-    presentThread_ = std::thread(&SwapchainContext::presentThreadLoop, this);
-}
-
-void SwapchainContext::stopPresentThreadLocked() {
-    if (!presentThreadRunning_) return;
-    {
-        std::lock_guard<std::mutex> plk(presentMu_);
-        stopPresentThread_ = true;
-        abortPresentSleep_ = true;
-    }
-    presentCv_.notify_all();
-    if (presentThread_.joinable()) {
-        presentThread_.join();
-    }
-    presentThreadRunning_ = false;
-}
-
-void SwapchainContext::drainPresentThread(bool abortSleep) {
-    std::unique_lock<std::mutex> plk(presentMu_);
-    if (!presentThreadRunning_) return;
-    if (abortSleep) {
-        abortPresentSleep_ = true;
-        presentCv_.notify_all();
-    }
-    presentDoneCv_.wait(plk, [&]() {
-        return !hasPendingBatch_ && !presentBusy_;
-    });
-    abortPresentSleep_ = false;
-}
-
-void SwapchainContext::presentThreadLoop() {
-    while (true) {
-        PendingPresentBatch batch{};
-        {
-            std::unique_lock<std::mutex> plk(presentMu_);
-            presentCv_.wait(plk, [&]() {
-                return stopPresentThread_ || hasPendingBatch_;
-            });
-            if (stopPresentThread_) {
-                hasPendingBatch_ = false;
-                presentBusy_ = false;
-                presentDoneCv_.notify_all();
-                return;
-            }
-            batch = pendingBatch_;
-            hasPendingBatch_ = false;
-            presentBusy_ = true;
-        }
-
-        // 1. Wait until GPU finishes cmdEstimate + cmdGen (NO locks held!)
-        const VkResult fRes = dev_->WaitForFences(dev_->device, 1, &batch.batchFence, VK_TRUE, 250'000'000ULL);
-        const uint64_t fenceReadyNs = steadyNowNs();
-        const float batchGpuMs = static_cast<float>(fenceReadyNs - batch.submitNs) / 1e6f;
-
-        VkResult worstRes = (fRes == VK_SUCCESS) ? VK_SUCCESS : VK_ERROR_DEVICE_LOST;
-        float measuredGapMs = 0.0f;
-
-        // 2. Deliver [gen0..gen(n-1), real] spaced evenly across display VBlanks!
-        if (fRes == VK_SUCCESS) {
-            for (int i = 0; i < batch.count; ++i) {
-                uint64_t targetNs = 0;
-                {
-                    std::unique_lock<std::mutex> plk(presentMu_);
-                    if (stopPresentThread_) break;
-                    const uint64_t now = steadyNowNs();
-                    if (lastPresentSentNs_ > 0 && now < lastPresentSentNs_ + batch.slotIntervalNs && !abortPresentSleep_) {
-                        targetNs = lastPresentSentNs_ + batch.slotIntervalNs;
-                        const uint64_t waitNs = std::min<uint64_t>(targetNs - now, 45'000'000ULL);
-                        targetNs = now + waitNs;
-                        if (waitNs > 1'200'000ULL) {
-                            const auto wakeTp = std::chrono::steady_clock::now() +
-                                                std::chrono::nanoseconds(waitNs - 650'000ULL);
-                            presentCv_.wait_until(plk, wakeTp, [&]() {
-                                return stopPresentThread_ || abortPresentSleep_;
-                            });
-                        }
-                    }
-                    if (stopPresentThread_) break;
-                    if (abortPresentSleep_) targetNs = 0;
-                }
-
-                // Short high-precision spin for the final ~0.65 ms (outside locks)
-                if (targetNs > 0) {
-                    while (steadyNowNs() < targetNs) {
-                        std::this_thread::yield();
-                    }
-                }
-
-                VkPresentInfoKHR pi{};
-                pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
-                pi.waitSemaphoreCount = 1;
-                pi.pWaitSemaphores = &batch.waitSems[i];
-                pi.swapchainCount = 1;
-                pi.pSwapchains = &swapchain_;
-                pi.pImageIndices = &batch.imageIndices[i];
-
-                VkResult pRes = VK_SUCCESS;
-                {
-                    std::lock_guard<std::mutex> qlk(*batch.queueMu);
-                    pRes = dev_->QueuePresentKHR(batch.queue, &pi);
-                }
-
-                const uint64_t sentNs = steadyNowNs();
-                {
-                    std::lock_guard<std::mutex> plk(presentMu_);
-                    if (lastPresentSentNs_ > 0 && sentNs > lastPresentSentNs_) {
-                        const float gMs = static_cast<float>(sentNs - lastPresentSentNs_) / 1e6f;
-                        if (gMs < 150.0f) {
-                            measuredGapMs = gMs;
-                            asyncEmaGapMs_ = (asyncEmaGapMs_ <= 0.01f) ? gMs : (asyncEmaGapMs_ * 0.85f + gMs * 0.15f);
-                        }
-                    }
-                    // Smooth anchor: lock onto targetNs if within +/-3ms so drift never accumulates
-                    if (targetNs > 0 && sentNs >= targetNs && (sentNs - targetNs) <= 3'000'000ULL) {
-                        lastPresentSentNs_ = targetNs;
-                    } else {
-                        lastPresentSentNs_ = sentNs;
-                    }
-                }
-
-                if (pRes != VK_SUCCESS) {
-                    worstRes = pRes;
-                    if (pRes < 0) break; // VK_ERROR_OUT_OF_DATE_KHR / SURFACE_LOST / DEVICE_LOST
-                }
-            }
-        }
-
-        (void)measuredGapMs;
-        {
-            std::lock_guard<std::mutex> plk(presentMu_);
-            asyncEmaGpuMs_ = (asyncEmaGpuMs_ <= 0.01f) ? batchGpuMs : (asyncEmaGpuMs_ * 0.85f + batchGpuMs * 0.15f);
-            if (worstRes != VK_SUCCESS) {
-                lastAsyncPresentRes_ = worstRes;
-            }
-            presentBusy_ = false;
-        }
-        presentDoneCv_.notify_all();
-    }
-}
-
 bool SwapchainContext::createPrivateTex(VkFormat fmt, VkImageUsageFlags usage, PrivateTex& out) {
     out = PrivateTex{};
     out.format = fmt;
@@ -348,10 +196,9 @@ bool SwapchainContext::init(const SkyFgSettings& initialSettings, uint32_t queue
        << " present=" << presentModeName(origPresentMode_) << "->" << presentModeName(actualPresentMode_)
        << " images=" << origMinImages_ << "->" << imgCount
        << " maxGen=" << maxGenCapacity_
-       << " flowScale=" << initialSettings.flowScalePercent << "% (async-pacer)";
+       << " flowScale=" << initialSettings.flowScalePercent << "%";
     store.logLine(ss.str());
 
-    startPresentThreadLocked();
     return ensureEngine(initialSettings, queueFamily);
 }
 
@@ -361,8 +208,6 @@ bool SwapchainContext::ensureEngine(const SkyFgSettings& settings, uint32_t queu
         return true;
     }
 
-    // Drain async present thread & all 4 in-flight sync slots cleanly before rebuilding
-    drainPresentThread(true);
     for (int i = 0; i < kSyncSlots; ++i) {
         if (syncSlots_[i].batchFence != VK_NULL_HANDLE) {
             dev_->WaitForFences(dev_->device, 1, &syncSlots_[i].batchFence, VK_TRUE, 2'000'000'000ULL);
@@ -477,7 +322,6 @@ bool SwapchainContext::ensureEngine(const SkyFgSettings& settings, uint32_t queu
 
 void SwapchainContext::destroy() {
     std::lock_guard<std::mutex> lock(mu_);
-    stopPresentThreadLocked();
     if (!dev_ || dev_->device == VK_NULL_HANDLE) return;
 
     for (int i = 0; i < kSyncSlots; ++i) {
@@ -602,12 +446,6 @@ void SwapchainContext::updateWindowedFps(
         measuredSrcFps_ = static_cast<float>(static_cast<double>(winRealFrames_) / elapsedSec);
         measuredOutFps_ = static_cast<float>(static_cast<double>(winRealFrames_ + winGenFrames_) / elapsedSec);
 
-        {
-            std::lock_guard<std::mutex> plk(presentMu_);
-            if (asyncEmaGpuMs_ > 0.01f) emaGpuMs_ = asyncEmaGpuMs_;
-            if (asyncEmaGapMs_ > 0.01f) emaGapMs_ = asyncEmaGapMs_;
-        }
-
         auto& store = LayerRegistry::get().configStore();
         SkyFgLiveStatus st{};
         st.active = (winGenFrames_ > 0);
@@ -660,30 +498,9 @@ VkResult SwapchainContext::onQueuePresent(
     const uint64_t nowNs = steadyNowNs();
     auto& store = LayerRegistry::get().configStore();
     const SkyFgSettings settings = store.poll(nowNs);
-    auto qMu = LayerRegistry::get().queueMutex(queue);
-
-    // Propagate any fatal async swapchain result (e.g. VK_ERROR_OUT_OF_DATE_KHR on resize) immediately
-    {
-        std::lock_guard<std::mutex> plk(presentMu_);
-        if (lastAsyncPresentRes_ < 0) {
-            const VkResult err = lastAsyncPresentRes_;
-            lastAsyncPresentRes_ = VK_SUCCESS;
-            if (origPresent.pResults) origPresent.pResults[0] = err;
-            return err;
-        }
-    }
 
     auto passthroughReal = [&](const char* note) -> VkResult {
-        drainPresentThread(false);
-        {
-            std::lock_guard<std::mutex> plk(presentMu_);
-            lastPresentSentNs_ = 0;
-        }
-        VkResult r = VK_SUCCESS;
-        {
-            std::lock_guard<std::mutex> qlk(*qMu);
-            r = dev_->QueuePresentKHR(queue, &origPresent);
-        }
+        const VkResult r = dev_->QueuePresentKHR(queue, &origPresent);
         updateWindowedFps(nowNs, 0, 0, false, r, settings, note);
         return r;
     };
@@ -702,7 +519,7 @@ VkResult SwapchainContext::onQueuePresent(
         return passthroughReal("init_failed");
     }
 
-    // 1. Optional clean Source FPS Cap (locks real game cadence e.g. 30->60 or 45->90 on Steam Deck!)
+    // 1. Optional clean Source FPS Cap (locks real game cadence e.g. 30->60 or 45->90 on Steam Deck)
     if (settings.sourceFpsCap >= 20) {
         const uint64_t capPeriodNs = static_cast<uint64_t>(1'000'000'000.0 / static_cast<double>(settings.sourceFpsCap));
         if (lastCapAnchorNs_ > 0 && nowNs < lastCapAnchorNs_ + capPeriodNs) {
@@ -718,11 +535,6 @@ VkResult SwapchainContext::onQueuePresent(
         lastCapAnchorNs_ = 0;
     }
 
-    // 2. Ensure previous async batch has finished presenting real(N-1) (already idle ~10ms ago at 30fps!)
-    //    Guarantees strict chronological order: gen(N-1) -> real(N-1) -> gen(N) -> real(N)
-    //    AND guarantees previous batchFence already signaled before resetting engine descPool_!
-    drainPresentThread(false);
-
     const uint64_t frameStartNs = steadyNowNs();
     FramePlan plan = pacer_.planPresent(frameStartNs, settings);
     plan.genCount = std::min(plan.genCount, maxGenCapacity_);
@@ -730,8 +542,6 @@ VkResult SwapchainContext::onQueuePresent(
     if (plan.resetHistory) {
         hasValidPrev_ = false;
         engine_.resetTemporalHistory();
-        std::lock_guard<std::mutex> plk(presentMu_);
-        lastPresentSentNs_ = 0;
     }
 
     if (lastSubmittedSyncIdx_ >= 0) {
@@ -753,7 +563,7 @@ VkResult SwapchainContext::onQueuePresent(
     const uint64_t tSubmitStart = steadyNowNs();
     const bool doGenerate = hasValidPrev_ && (plan.genCount > 0);
 
-    // 3. Record Command Buffer 0: DCC-safe copy realImg -> ringTex_[currSlot] + pyramid (+ estimatePair)
+    // 2. Record Command Buffer 0: DCC-safe copy realImg -> ringTex_[currSlot] + pyramid (+ estimatePair)
     dev_->ResetCommandBuffer(slot.cmdEstimate, 0);
     VkCommandBufferBeginInfo bi{};
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
@@ -802,19 +612,28 @@ VkResult SwapchainContext::onQueuePresent(
     estSub.signalSemaphoreCount = 1;
     estSub.pSignalSemaphores = &estSigSem;
 
-    {
-        std::lock_guard<std::mutex> qlk(*qMu);
-        if (dev_->QueueSubmit(queue, 1, &estSub, doGenerate ? VK_NULL_HANDLE : slot.batchFence) != VK_SUCCESS) {
-            return passthroughReal("est_submit_failed");
-        }
+    if (dev_->QueueSubmit(queue, 1, &estSub, doGenerate ? VK_NULL_HANDLE : slot.batchFence) != VK_SUCCESS) {
+        return passthroughReal("est_submit_failed");
     }
 
     int deliveredGen = 0;
-    uint32_t genIndices[3]{};
     bool acqFailed = false;
     bool realReadySignaled = !doGenerate;
+    uint64_t lastGenPresentNs = 0;
 
-    // 4. Synthesize each generated frame on GPU (with full semaphore chaining)
+    // Target VBlank spacing between consecutive presents (gen -> gen -> real) so Gamescope/XWayland
+    // scans out EVERY generated frame on its own VBlank instead of overwriting it 0.1ms later!
+    const double maxHz = static_cast<double>(std::clamp(settings.maxRefreshHz, 30, 360));
+    const double minSlotNs = (1e9 / maxHz) * 0.96;
+    double refIntervalNs = pacer_.emaIntervalNs();
+    if (settings.sourceFpsCap >= 20) {
+        refIntervalNs = std::max(refIntervalNs, (1e9 / static_cast<double>(settings.sourceFpsCap)) * 0.98);
+    }
+    const double slotIntervalNs = doGenerate
+        ? std::clamp(refIntervalNs / static_cast<double>(plan.genCount + 1), minSlotNs, 33'333'333.0)
+        : 0.0;
+
+    // 3. Synthesize & present each generated frame strictly BEFORE realImg (100% single-threaded WSI!)
     if (doGenerate) {
         VkSemaphore prevStageSem = slot.estDoneSem;
         for (int k = 0; k < plan.genCount; ++k) {
@@ -891,12 +710,7 @@ VkResult SwapchainContext::onQueuePresent(
             gSub.signalSemaphoreCount = 2;
             gSub.pSignalSemaphores = gSignals;
 
-            VkResult subRes = VK_SUCCESS;
-            {
-                std::lock_guard<std::mutex> qlk(*qMu);
-                subRes = dev_->QueueSubmit(queue, 1, &gSub, isLastGen ? slot.batchFence : VK_NULL_HANDLE);
-            }
-            if (subRes != VK_SUCCESS) {
+            if (dev_->QueueSubmit(queue, 1, &gSub, isLastGen ? slot.batchFence : VK_NULL_HANDLE) != VK_SUCCESS) {
                 acqFailed = true;
                 break;
             }
@@ -906,7 +720,22 @@ VkResult SwapchainContext::onQueuePresent(
                 prevStageSem = slot.genChainSem[k];
             }
 
-            genIndices[deliveredGen] = genImgIdx;
+            if (k > 0 && lastGenPresentNs > 0) {
+                paceUntil(lastGenPresentNs + static_cast<uint64_t>(slotIntervalNs));
+            }
+
+            VkPresentInfoKHR genPresent{};
+            genPresent.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+            genPresent.waitSemaphoreCount = 1;
+            genPresent.pWaitSemaphores = &slot.genDoneSem[k];
+            genPresent.swapchainCount = 1;
+            genPresent.pSwapchains = &swapchain_;
+            genPresent.pImageIndices = &genImgIdx;
+            const VkResult gpRes = dev_->QueuePresentKHR(queue, &genPresent);
+            lastGenPresentNs = steadyNowNs();
+            if (gpRes != VK_SUCCESS && gpRes != VK_SUBOPTIMAL_KHR) {
+                break;
+            }
             deliveredGen++;
         }
 
@@ -919,72 +748,39 @@ VkResult SwapchainContext::onQueuePresent(
             bridgeSub.pWaitDstStageMask = &bridgeStage;
             bridgeSub.signalSemaphoreCount = 1;
             bridgeSub.pSignalSemaphores = &slot.realReadySem;
-            std::lock_guard<std::mutex> qlk(*qMu);
             dev_->QueueSubmit(queue, 1, &bridgeSub, slot.batchFence);
             realReadySignaled = true;
         }
     }
 
-    // 5. Present:
-    //    - If we generated frames, enqueue [gen0..gen(n-1), real] on our Async Present Pacing Thread
-    //      so EVERY frame hits its own VBlank evenly spaced (e.g. 16.67ms for 30->60, 11.11ms for 30->90)
-    //      WITHOUT stalling the game thread and WITHOUT Gamescope overwriting genImg!
-    //    - During warmup / 0-gen passthrough, present realImg directly with zero pacing delay.
-    VkResult finalRes = VK_SUCCESS;
+    // 4. Wait for GPU completion & ALWAYS pace realPresent strictly 1 VBlank slot AFTER genPresent
+    //    (even on FIFO!) so Gamescope/XWayland NEVER overwrites genImg before scanout!
     if (deliveredGen > 0) {
-        const double maxHz = static_cast<double>(std::clamp(settings.maxRefreshHz, 30, 360));
-        const double minSlotNs = (1e9 / maxHz) * 0.96;
-        double refIntervalNs = pacer_.emaIntervalNs();
-        if (settings.sourceFpsCap >= 20) {
-            const double capNs = 1e9 / static_cast<double>(settings.sourceFpsCap);
-            refIntervalNs = std::max(refIntervalNs, capNs * 0.98);
+        const VkResult fRes = dev_->WaitForFences(dev_->device, 1, &slot.batchFence, VK_TRUE, 100'000'000ULL);
+        const uint64_t gpuDoneNs = steadyNowNs();
+        if (fRes == VK_SUCCESS) {
+            const float realGpuMs = static_cast<float>(gpuDoneNs - tSubmitStart) / 1e6f;
+            emaGpuMs_ = (emaGpuMs_ <= 0.01f) ? realGpuMs : (emaGpuMs_ * 0.85f + realGpuMs * 0.15f);
         }
-        const double naturalSlotNs = refIntervalNs / static_cast<double>(deliveredGen + 1);
-        const uint64_t slotIntervalNs = static_cast<uint64_t>(std::clamp(naturalSlotNs, minSlotNs, 45'000'000.0));
 
-        PendingPresentBatch batch{};
-        batch.queue = queue;
-        batch.queueMu = qMu;
-        batch.batchFence = slot.batchFence;
-        batch.submitNs = tSubmitStart;
-        batch.slotIntervalNs = slotIntervalNs;
-        batch.count = deliveredGen + 1;
-        for (int k = 0; k < deliveredGen; ++k) {
-            batch.imageIndices[k] = genIndices[k];
-            batch.waitSems[k] = slot.genDoneSem[k];
-        }
-        batch.imageIndices[deliveredGen] = realImageIndex;
-        batch.waitSems[deliveredGen] = slot.realReadySem;
+        const uint64_t targetByGen = lastGenPresentNs + static_cast<uint64_t>(slotIntervalNs);
+        const uint64_t targetByGpu = gpuDoneNs + static_cast<uint64_t>(slotIntervalNs * 0.75);
+        const uint64_t maxDeadline = frameStartNs + static_cast<uint64_t>(slotIntervalNs * 1.45);
+        const uint64_t realDeadline = std::min(std::max(targetByGen, targetByGpu), maxDeadline);
+        paceUntil(realDeadline);
 
-        {
-            std::lock_guard<std::mutex> plk(presentMu_);
-            pendingBatch_ = batch;
-            hasPendingBatch_ = true;
-            if (lastAsyncPresentRes_ == VK_SUBOPTIMAL_KHR) {
-                finalRes = VK_SUBOPTIMAL_KHR;
-                lastAsyncPresentRes_ = VK_SUCCESS;
-            }
-        }
-        presentCv_.notify_one();
-
-        if (origPresent.pResults) {
-            origPresent.pResults[0] = finalRes;
-        }
-    } else {
-        {
-            std::lock_guard<std::mutex> plk(presentMu_);
-            lastPresentSentNs_ = 0;
-        }
-        VkPresentInfoKHR realPresent = origPresent;
-        realPresent.waitSemaphoreCount = 1;
-        realPresent.pWaitSemaphores = &slot.realReadySem;
-        std::lock_guard<std::mutex> qlk(*qMu);
-        finalRes = dev_->QueuePresentKHR(queue, &realPresent);
+        const float gapMs = static_cast<float>(steadyNowNs() - lastGenPresentNs) / 1e6f;
+        emaGapMs_ = (emaGapMs_ <= 0.01f) ? gapMs : (emaGapMs_ * 0.85f + gapMs * 0.15f);
     }
+
+    VkPresentInfoKHR realPresent = origPresent;
+    realPresent.waitSemaphoreCount = 1;
+    realPresent.pWaitSemaphores = &slot.realReadySem;
+    const VkResult finalRes = dev_->QueuePresentKHR(queue, &realPresent);
 
     lastSubmittedSyncIdx_ = curIdx;
 
-    // 6. Advance ring slots & temporal prior
+    // 5. Advance ring slots & temporal prior
     if (doGenerate) {
         engine_.promoteTemporalPrior();
     }
