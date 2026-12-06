@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""Rebrand MAKO v5.5.0 Decky plugin UI strings and i18n bundles to SkyFG / SkyFrame.
+"""Rebrand & streamline MAKO v5.5.0 Decky plugin UI strings and i18n bundles for SkyFG v2.0.1.
 
-Keeps all i18n keys, placeholders, and strict i18n-contract.mjs invariants intact:
-- Every t("KEY", "fallback") literal in src/ matches defaults/i18n/template.json exactly.
-- Unused keys (removed Lossless Scaling / Ko-fi UI) are pruned across template.json and every locale.
-- Preserves explicit credit that SkyFG is based on MAKO v5.5.0 (GPL-3.0-or-later).
+Removes unused non-FG UI components (Scaling, Shaders, External Tools, Manual Overrides,
+Remote Play, Flatpak Setup, Fgmod, Lossless Scaling) and keeps every remaining t(KEY, fallback)
+in src/ 100% synced with defaults/i18n/template.json and all Steam locales.
 """
 
 from __future__ import annotations
 
 import json
 import re
+import shutil
 from pathlib import Path
 
 PLUGIN_DIR = Path(r"D:\SkyFG\mako-exp\mako-repo\plugin")
@@ -19,26 +19,32 @@ SRC_DIR = PLUGIN_DIR / "src"
 
 METADATA_FILES = {"language_metadata.json", "steam_language_map.json", "template.json"}
 
-# Bespoke English overrides (must match t(KEY, fallback) in src/)
+# Unused UI component files removed for streamlined SkyFG (Frame Gen + Overlay + Fixes only)
+OBSOLETE_SRC_PATHS = [
+    SRC_DIR / "components" / "SupportMakoButton.tsx",
+    SRC_DIR / "components" / "ScalingControl.tsx",
+    SRC_DIR / "components" / "FgmodClipboardButton.tsx",
+    SRC_DIR / "components" / "FlatpaksModal.tsx",
+    SRC_DIR / "components" / "RemotePlaySection.tsx",
+    SRC_DIR / "components" / "ModelDropdown.tsx",
+    SRC_DIR / "components" / "ModelWarning.tsx",
+    SRC_DIR / "components" / "settings" / "ExternalToolsConfigurationGroup.tsx",
+    SRC_DIR / "components" / "settings" / "ManualOverridesConfigurationGroup.tsx",
+    SRC_DIR / "components" / "settings" / "ShadersConfigurationGroup.tsx",
+    SRC_DIR / "components" / "settings" / "shaders",
+]
+
+# Bespoke English overrides (synced directly into src/ t(KEY, fallback) & template.json)
 EN_OVERRIDES: dict[str, str] = {
-    "SCALING_ENABLED_DESC": (
-        "Enable before launch for SkyFG Scaler; off disables scaling. "
-        "Test Fullscreen, Borderless Fullscreen, or Windowed if Scaling does not work."
-    ),
-    "SCALING_METHOD_MAKO": "SkyFG Scaler",
-    "SCALING_SHARPNESS_DESC": "SkyFG Scaler: 0–100% of its 3x sharpening baseline.",
-    "CONFIG_ULTRA_PERFORMANCE_DESC": (
-        "Cuts GPU and memory use on low-power devices at some cost to image quality. "
-        "Locks Flow Scale at 60% for SkyFrame, uses at least Performance mode, "
-        "and selects SkyFG Scaler when Scaling is enabled."
-    ),
-    "CONFIG_ALLOW_FP16_DESC": (
-        "Global precision setting for all profiles: on requests FP16; off uses FP32. "
-        "Applies to SkyFrame and SkyFG Scaler. Restart the game after changing it."
-    ),
-    "CONFIG_FG_MODEL_DESC": (
-        "SkyFrame Fluid Cinema runs natively over Vulkan 1.2 on top of the MAKO v5.5.0 "
-        "Gamescope renderer. No external DLLs required."
+    "CONTENT_TAB_FRAME_GENERATION": "Frame-gen",
+    "CONTENT_TAB_PERFORMANCE": "Performance",
+    "CONTENT_TAB_PERFORMANCE_SHORT": "Perf",
+    "CONTENT_TAB_ADVANCED": "Overlay",
+    "CONTENT_TAB_COMPATIBILITY": "Fixes",
+    "CONFIG_SECTION_TITLE": "Overlay & Limits",
+    "CONFIG_WORKAROUNDS_TITLE": "Compatibility Fixes",
+    "FRAME_GENERATION_PROVISIONED_DESC": (
+        "Enable before launch to load SkyFrame Frame Generation; turn off to disable generation completely."
     ),
     "CONFIG_MAKO_FG_MODE": "SkyFrame Mode",
     "CONFIG_MAKO_FG_MODE_DESC": (
@@ -46,34 +52,83 @@ EN_OVERRIDES: dict[str, str] = {
         "Performance and Extra Performance save more GPU time; Quality uses denser motion analysis. "
         "Ultra Performance uses at least Performance."
     ),
+    "CONFIG_ULTRA_PERFORMANCE_DESC": (
+        "Cuts GPU and memory use on low-power devices at some cost to image quality. "
+        "Locks Flow Scale at 60% for SkyFrame and uses at least Performance mode."
+    ),
+    "CONFIG_MAKO_OVERLAY": "SkyFG Overlay",
+    "CONFIG_MAKO_OVERLAY_DESC": (
+        "Shows live SkyFG FPS, frame times, SkyFrame mode, and GPU details in game. Applies live."
+    ),
+    "CONFIG_GAMESCOPE_WSI_COMPATIBILITY_DESC": (
+        "May reduce coloured or pixelated motion artifacts through Gamescope presentation. "
+        "Optional with Frame Generation; enable only if needed."
+    ),
+    "LIVE_STATUS_FEATURES_OFF_DESC": "Frame Generation is off in this profile.",
+    "LIVE_STATUS_WAITING_DESC": (
+        "Live metrics unavailable; SkyFG may still work. Launch the game with skyfg-run to see active telemetry."
+    ),
+    "CONTENT_ENGINE_FILES_DIFFER": (
+        "Installed SkyFG Renderer or SkyFrame host files differ from this plugin's copies."
+    ),
+    "CONTENT_ENGINE_UPDATE_DESC": (
+        "Update installs this plugin's isolated SkyFG Renderer and SkyFrame engine without touching official MAKO."
+    ),
+    "USAGE_ISOLATION_NOTE": (
+        "Do not combine SkyFG with another frame-generation tool in the same game's launch options. "
+        "Official MAKO can remain installed in Decky for other games without conflicts."
+    ),
+    "LAUNCH_GAMES_SHORTCUT_FLATPAK": (
+        "Flatpak shortcut: add skyfg-run directly in the app's launcher settings"
+    ),
 }
 
 # Bespoke Russian overrides
 RU_OVERRIDES: dict[str, str] = {
-    "SCALING_ENABLED_DESC": (
-        "Включите перед запуском для SkyFG Scaler; отключение выключает масштабирование. "
-        "Если масштабирование не работает, попробуйте полноэкранный режим, окно без рамок или оконный режим."
-    ),
-    "SCALING_METHOD_MAKO": "SkyFG Scaler",
-    "SCALING_SHARPNESS_DESC": "SkyFG Scaler: 0–100% от базового уровня 3x резкости.",
-    "CONFIG_ULTRA_PERFORMANCE_DESC": (
-        "Снижает нагрузку на GPU и память на портативных устройствах ценой небольшого снижения качества. "
-        "Фиксирует масштаб потока на 60% для SkyFrame, использует режим не ниже «Производительность» "
-        "и выбирает SkyFG Scaler при включённом масштабировании."
-    ),
-    "CONFIG_ALLOW_FP16_DESC": (
-        "Глобальная настройка точности для всех профилей: включено — FP16; выключено — FP32. "
-        "Применяется к SkyFrame и SkyFG Scaler. После изменения перезапустите игру."
-    ),
-    "CONFIG_FG_MODEL_DESC": (
-        "SkyFrame Fluid Cinema работает нативно через Vulkan 1.2 на базе рендерера MAKO v5.5.0 для Gamescope. "
-        "Внешние DLL не требуются."
+    "CONTENT_TAB_FRAME_GENERATION": "Генерация",
+    "CONTENT_TAB_PERFORMANCE": "Производительность",
+    "CONTENT_TAB_PERFORMANCE_SHORT": "Произв.",
+    "CONTENT_TAB_ADVANCED": "Оверлей",
+    "CONTENT_TAB_COMPATIBILITY": "Фиксы",
+    "CONFIG_SECTION_TITLE": "Оверлей и лимиты",
+    "CONFIG_WORKAROUNDS_TITLE": "Фиксы совместимости",
+    "FRAME_GENERATION_PROVISIONED_DESC": (
+        "Включите перед запуском для загрузки генерации кадров SkyFrame; отключение полностью убирает генерацию."
     ),
     "CONFIG_MAKO_FG_MODE": "Режим SkyFrame",
     "CONFIG_MAKO_FG_MODE_DESC": (
         "Управляет плотностью оптического потока SkyFrame. «Баланс» настроен под Steam Deck 15W. "
         "«Производительность» и «Ультра-производительность» экономят ресурсы GPU; «Качество» даёт более детальный анализ движения. "
         "«Ультра-производительность» использует режим не ниже «Производительность»."
+    ),
+    "CONFIG_ULTRA_PERFORMANCE_DESC": (
+        "Снижает нагрузку на GPU и память на портативных устройствах ценой небольшого снижения качества. "
+        "Фиксирует масштаб потока на 60% для SkyFrame и использует режим не ниже «Производительность»."
+    ),
+    "CONFIG_MAKO_OVERLAY": "Оверлей SkyFG",
+    "CONFIG_MAKO_OVERLAY_DESC": (
+        "Показывает FPS, время кадра, режим SkyFrame и данные GPU прямо в игре в стиле SkyFG. Применяется на лету."
+    ),
+    "CONFIG_GAMESCOPE_WSI_COMPATIBILITY_DESC": (
+        "Может уменьшить цветовые или пиксельные артефакты движения через презентацию Gamescope. "
+        "Опционально для генерации кадров; включайте только при необходимости."
+    ),
+    "LIVE_STATUS_FEATURES_OFF_DESC": "Генерация кадров отключена в этом профиле.",
+    "LIVE_STATUS_WAITING_DESC": (
+        "Живые метрики недоступны; SkyFG всё равно может работать. Запустите игру с параметром skyfg-run."
+    ),
+    "CONTENT_ENGINE_FILES_DIFFER": (
+        "Установленные файлы SkyFG Renderer или хоста SkyFrame отличаются от версии в плагине."
+    ),
+    "CONTENT_ENGINE_UPDATE_DESC": (
+        "Обновление установит изолированный SkyFG Renderer и движок SkyFrame, не затрагивая официальный MAKO."
+    ),
+    "USAGE_ISOLATION_NOTE": (
+        "Не совмещайте SkyFG с другими генераторами кадров в параметрах запуска одной игры. "
+        "Официальный MAKO может спокойно стоять рядом в Decky для других игр без конфликтов."
+    ),
+    "LAUNCH_GAMES_SHORTCUT_FLATPAK": (
+        "Ярлык Flatpak: добавьте skyfg-run напрямую в параметрах запуска этого приложения"
     ),
     "STATUS_ENGINE_CHECKING": "Проверка SkyFG Renderer…",
     "STATUS_ENGINE_INSTALLED": "SkyFG Renderer установлен",
@@ -100,7 +155,6 @@ RU_OVERRIDES: dict[str, str] = {
 
 
 def rebrand_text(text: str) -> str:
-    # Preserve placeholders {name} completely untouched
     parts = re.split(r"(\{[a-z][a-z0-9_]*\})", text)
     out = []
     for i, part in enumerate(parts):
@@ -119,7 +173,6 @@ def rebrand_text(text: str) -> str:
 
 
 def extract_used_keys() -> set[str]:
-    """Find every translation key passed to t("KEY", ...) in src/."""
     used: set[str] = set()
     pattern = re.compile(r'\bt\(\s*["\']([A-Z][A-Z0-9_]*)["\']\s*,')
     for path in SRC_DIR.rglob("*"):
@@ -131,15 +184,7 @@ def extract_used_keys() -> set[str]:
     return used
 
 
-def js_quote_matching(orig_literal: str, new_value: str) -> str:
-    """Format new_value using the same JS string quote style where safe."""
-    # Always use JSON double-quoted string (valid in TS/JS for all newlines/quotes/unicode)
-    return json.dumps(new_value, ensure_ascii=False)
-
-
 def sync_src_fallbacks(template: dict[str, str]) -> int:
-    """Rewrite second argument of every t("KEY", "fallback"[, ...]) in src/ to match template[KEY]."""
-    # Match t( "KEY" , <string literal>  where string literal is "..." or '...'
     call_re = re.compile(
         r'(\bt\(\s*["\']([A-Z][A-Z0-9_]*)["\']\s*,\s*)(?:"(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\')',
         re.DOTALL,
@@ -155,7 +200,7 @@ def sync_src_fallbacks(template: dict[str, str]) -> int:
             prefix, key = m.group(1), m.group(2)
             if key not in template:
                 return m.group(0)
-            new_lit = js_quote_matching(m.group(0), template[key])
+            new_lit = json.dumps(template[key], ensure_ascii=False)
             replacement = f"{prefix}{new_lit}"
             if replacement != m.group(0):
                 updated_calls += 1
@@ -168,11 +213,14 @@ def sync_src_fallbacks(template: dict[str, str]) -> int:
 
 
 def main() -> None:
-    # 1. Remove SupportMakoButton.tsx (Ko-fi button referencing ../../../engine/)
-    support_btn = SRC_DIR / "components" / "SupportMakoButton.tsx"
-    if support_btn.exists():
-        support_btn.unlink()
-        print("Removed src/components/SupportMakoButton.tsx")
+    # 1. Remove obsolete non-FG UI components so Rollup & auditI18n stay lean and clean
+    for p in OBSOLETE_SRC_PATHS:
+        if p.is_dir():
+            shutil.rmtree(p)
+            print(f"Removed dir: {p.relative_to(PLUGIN_DIR)}")
+        elif p.exists():
+            p.unlink()
+            print(f"Removed file: {p.relative_to(PLUGIN_DIR)}")
 
     # 2. Load template.json, rebrand + apply EN overrides, prune unused keys
     template_path = I18N_DIR / "template.json"
@@ -192,7 +240,7 @@ def main() -> None:
         encoding="utf-8",
         newline="\n",
     )
-    print(f"Updated template.json: {len(new_template)} keys kept, {len(pruned)} pruned: {pruned}")
+    print(f"Updated template.json: {len(new_template)} keys kept, {len(pruned)} pruned")
 
     # 3. Update every locale file in exact template key order
     for locale_path in sorted(I18N_DIR.glob("*.json")):
