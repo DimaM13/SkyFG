@@ -26,39 +26,36 @@ layout(push_constant) uniform PC {
     int pad;
 } pc;
 
-const vec4 W_FEAT = vec4(0.32, 0.48, 0.10, 0.10);
+// Balanced feature weights: true luminance (50%) + chroma (28%) + local contrast (22%)
+// Prevents fractional-bilinear Y_norm attenuation bias on sharp repetitive game textures!
+const vec4 W_FEAT = vec4(0.50, 0.22, 0.14, 0.14);
 
-float patchCost5(vec2 p, vec2 v, float st, vec2 invSz) {
-    vec2 q = p + v;
-    float c = 2.0 * dot(abs(texture(uSrcFeat, (p + 0.5) * invSz) - texture(uDstFeat, (q + 0.5) * invSz)), W_FEAT);
-    c += dot(abs(texture(uSrcFeat, (p + vec2(-st, 0.0) + 0.5) * invSz) - texture(uDstFeat, (q + vec2(-st, 0.0) + 0.5) * invSz)), W_FEAT);
-    c += dot(abs(texture(uSrcFeat, (p + vec2( st, 0.0) + 0.5) * invSz) - texture(uDstFeat, (q + vec2( st, 0.0) + 0.5) * invSz)), W_FEAT);
-    c += dot(abs(texture(uSrcFeat, (p + vec2(0.0, -st) + 0.5) * invSz) - texture(uDstFeat, (q + vec2(0.0, -st) + 0.5) * invSz)), W_FEAT);
-    c += dot(abs(texture(uSrcFeat, (p + vec2(0.0,  st) + 0.5) * invSz) - texture(uDstFeat, (q + vec2(0.0,  st) + 0.5) * invSz)), W_FEAT);
-    return c * (1.0 / 6.0);
-}
+vec4 gSrc[9];
 
-float patchCost9(vec2 p, vec2 v, float st, vec2 invSz) {
+float evalPatchCached(vec2 p, vec2 v, float st, vec2 invSz, bool fast5) {
     vec2 q = p + v;
-    float c = 2.0 * dot(abs(texture(uSrcFeat, (p + 0.5) * invSz) - texture(uDstFeat, (q + 0.5) * invSz)), W_FEAT);
-    c += dot(abs(texture(uSrcFeat, (p + vec2(-st, 0.0) + 0.5) * invSz) - texture(uDstFeat, (q + vec2(-st, 0.0) + 0.5) * invSz)), W_FEAT);
-    c += dot(abs(texture(uSrcFeat, (p + vec2( st, 0.0) + 0.5) * invSz) - texture(uDstFeat, (q + vec2( st, 0.0) + 0.5) * invSz)), W_FEAT);
-    c += dot(abs(texture(uSrcFeat, (p + vec2(0.0, -st) + 0.5) * invSz) - texture(uDstFeat, (q + vec2(0.0, -st) + 0.5) * invSz)), W_FEAT);
-    c += dot(abs(texture(uSrcFeat, (p + vec2(0.0,  st) + 0.5) * invSz) - texture(uDstFeat, (q + vec2(0.0,  st) + 0.5) * invSz)), W_FEAT);
-    c += 0.75 * dot(abs(texture(uSrcFeat, (p + vec2(-st, -st) + 0.5) * invSz) - texture(uDstFeat, (q + vec2(-st, -st) + 0.5) * invSz)), W_FEAT);
-    c += 0.75 * dot(abs(texture(uSrcFeat, (p + vec2( st, -st) + 0.5) * invSz) - texture(uDstFeat, (q + vec2( st, -st) + 0.5) * invSz)), W_FEAT);
-    c += 0.75 * dot(abs(texture(uSrcFeat, (p + vec2(-st,  st) + 0.5) * invSz) - texture(uDstFeat, (q + vec2(-st,  st) + 0.5) * invSz)), W_FEAT);
-    c += 0.75 * dot(abs(texture(uSrcFeat, (p + vec2( st,  st) + 0.5) * invSz) - texture(uDstFeat, (q + vec2( st,  st) + 0.5) * invSz)), W_FEAT);
+    float c = 2.0 * dot(abs(gSrc[0] - texture(uDstFeat, (q + 0.5) * invSz)), W_FEAT);
+    c += dot(abs(gSrc[1] - texture(uDstFeat, (q + vec2(-st, 0.0) + 0.5) * invSz)), W_FEAT);
+    c += dot(abs(gSrc[2] - texture(uDstFeat, (q + vec2( st, 0.0) + 0.5) * invSz)), W_FEAT);
+    c += dot(abs(gSrc[3] - texture(uDstFeat, (q + vec2(0.0, -st) + 0.5) * invSz)), W_FEAT);
+    c += dot(abs(gSrc[4] - texture(uDstFeat, (q + vec2(0.0,  st) + 0.5) * invSz)), W_FEAT);
+    if (fast5) {
+        return c * (1.0 / 6.0);
+    }
+    c += 0.75 * dot(abs(gSrc[5] - texture(uDstFeat, (q + vec2(-st, -st) + 0.5) * invSz)), W_FEAT);
+    c += 0.75 * dot(abs(gSrc[6] - texture(uDstFeat, (q + vec2( st, -st) + 0.5) * invSz)), W_FEAT);
+    c += 0.75 * dot(abs(gSrc[7] - texture(uDstFeat, (q + vec2(-st,  st) + 0.5) * invSz)), W_FEAT);
+    c += 0.75 * dot(abs(gSrc[8] - texture(uDstFeat, (q + vec2( st,  st) + 0.5) * invSz)), W_FEAT);
     return c * (1.0 / 9.0);
 }
 
-float evalPatch(vec2 p, vec2 v, float st, vec2 invSz, bool fast5) {
-    return fast5 ? patchCost5(p, v, st, invSz) : patchCost9(p, v, st, invSz);
+float blendI(vec4 f) {
+    return 0.65 * f.r + 0.35 * f.g;
 }
 
 float sampleBlendI(sampler2D tex, vec2 px, vec2 invSz) {
     vec2 rg = texture(tex, (px + 0.5) * invSz).rg;
-    return 0.45 * rg.r + 0.55 * rg.g;
+    return 0.65 * rg.r + 0.35 * rg.g;
 }
 
 void tryCand(
@@ -67,12 +64,12 @@ void tryCand(
     float pStride, vec2 invSz, bool fast5, bool isBlackBar,
     inout vec2 bestV, inout float bestTotal, inout float bestPhoto
 ) {
-    float pcCost = evalPatch(p, cand, pStride, invSz, fast5);
+    float pcCost = evalPatchCached(p, cand, pStride, invSz, fast5);
     vec2 dp = cand - parentPred;
     float reg = lamParent * min(sqrt(dot(dp, dp) + 0.25), 4.0);
     if (lamCam > 0.0) {
         vec2 dc = cand - camVec;
-        reg += lamCam * min(sqrt(dot(dc, dc) + 0.25), 3.0);
+        reg += lamCam * min(sqrt(dot(dc, dc) + 0.25), 4.0);
     }
     if (lamTemp > 0.0) {
         vec2 dt = cand - tempVec;
@@ -97,17 +94,28 @@ void main() {
     vec2 invSz = 1.0 / vec2(float(pc.sizeX), float(pc.sizeY));
     vec2 parentScale = vec2(pc.parentScaleX, pc.parentScaleY);
     vec2 fromL0Scale = vec2(pc.fromL0ScaleX, pc.fromL0ScaleY);
-    bool fast5 = (pc.level == 0);
-    float pStride = (pc.level >= 2) ? 1.5 : 1.0;
+    bool fast5 = (pc.level <= 1);
+    float pStride = (pc.level >= 3) ? 1.5 : 1.0;
 
-    float cY = texelFetch(uSrcFeat, ip, 0).r;
+    // Preload source patch ONCE into registers
+    gSrc[0] = texelFetch(uSrcFeat, ip, 0);
+    gSrc[1] = texture(uSrcFeat, (p + vec2(-pStride, 0.0) + 0.5) * invSz);
+    gSrc[2] = texture(uSrcFeat, (p + vec2( pStride, 0.0) + 0.5) * invSz);
+    gSrc[3] = texture(uSrcFeat, (p + vec2(0.0, -pStride) + 0.5) * invSz);
+    gSrc[4] = texture(uSrcFeat, (p + vec2(0.0,  pStride) + 0.5) * invSz);
+    if (!fast5) {
+        gSrc[5] = texture(uSrcFeat, (p + vec2(-pStride, -pStride) + 0.5) * invSz);
+        gSrc[6] = texture(uSrcFeat, (p + vec2( pStride, -pStride) + 0.5) * invSz);
+        gSrc[7] = texture(uSrcFeat, (p + vec2(-pStride,  pStride) + 0.5) * invSz);
+        gSrc[8] = texture(uSrcFeat, (p + vec2( pStride,  pStride) + 0.5) * invSz);
+    }
+
+    float cY = gSrc[0].r;
     bool isBlackBar = false;
     if (cY < 0.025) {
         float dMax = max(
-            max(abs(cY - texture(uSrcFeat, (p + vec2(-1.5, 0.0) + 0.5) * invSz).r),
-                abs(cY - texture(uSrcFeat, (p + vec2( 1.5, 0.0) + 0.5) * invSz).r)),
-            max(abs(cY - texture(uSrcFeat, (p + vec2(0.0, -1.5) + 0.5) * invSz).r),
-                abs(cY - texture(uSrcFeat, (p + vec2(0.0,  1.5) + 0.5) * invSz).r))
+            max(abs(cY - gSrc[1].r), abs(cY - gSrc[2].r)),
+            max(abs(cY - gSrc[3].r), abs(cY - gSrc[4].r))
         );
         isBlackBar = (dMax < 0.008);
     }
@@ -122,26 +130,34 @@ void main() {
     float lamCam = 0.0;
     if (pc.hasCam != 0) {
         camVec = ((pc.dir == 0) ? cam.xy : cam.zw) * fromL0Scale;
-        if (length(camVec) > 0.35) {
-            lamCam = 0.0040;
+        if (length(camVec) > 0.30) {
+            lamCam = 0.0085;
         }
     }
     vec2 tempVec = vec2(0.0);
     float lamTemp = 0.0;
     if (pc.hasTemporal != 0) {
         tempVec = texture(uTempFlow, parentUv).xy * fromL0Scale;
-        lamTemp = 0.0016;
+        lamTemp = 0.0020;
     }
-    float lamParent = (pc.hasParent != 0) ? 0.0025 : 0.0012;
+    float lamParent = (pc.hasParent != 0) ? 0.0075 : 0.0012;
 
     vec2 bestV = vec2(0.0);
     float bestTotal = 1e9;
     float bestPhoto = 1e9;
 
-    tryCand(p, vec2(0.0), parentPred, camVec, tempVec, lamParent, lamCam, lamTemp, pStride, invSz, fast5, isBlackBar, bestV, bestTotal, bestPhoto);
-
+    // 1. Evaluate parent & camera priors FIRST
     if (pc.hasParent != 0) {
         tryCand(p, parentPred, parentPred, camVec, tempVec, lamParent, lamCam, lamTemp, pStride, invSz, fast5, isBlackBar, bestV, bestTotal, bestPhoto);
+    }
+    if (pc.hasCam != 0) {
+        tryCand(p, camVec, parentPred, camVec, tempVec, lamParent, lamCam, lamTemp, pStride, invSz, fast5, isBlackBar, bestV, bestTotal, bestPhoto);
+    }
+
+    // Fast interior gate at L0: if parent/cam already matches cleanly (<0.016), skip neighbor/temp/local search!
+    bool needFullSearch = (pc.level > 0) || (bestPhoto > 0.016);
+
+    if (pc.hasParent != 0 && needFullSearch) {
         vec2 pTexel = parentScale * invSz;
         tryCand(p, texture(uParentFlow, parentUv + vec2(-pTexel.x, 0.0)).xy * parentScale, parentPred, camVec, tempVec, lamParent, lamCam, lamTemp, pStride, invSz, fast5, isBlackBar, bestV, bestTotal, bestPhoto);
         tryCand(p, texture(uParentFlow, parentUv + vec2( pTexel.x, 0.0)).xy * parentScale, parentPred, camVec, tempVec, lamParent, lamCam, lamTemp, pStride, invSz, fast5, isBlackBar, bestV, bestTotal, bestPhoto);
@@ -149,15 +165,29 @@ void main() {
         tryCand(p, texture(uParentFlow, parentUv + vec2(0.0,  pTexel.y)).xy * parentScale, parentPred, camVec, tempVec, lamParent, lamCam, lamTemp, pStride, invSz, fast5, isBlackBar, bestV, bestTotal, bestPhoto);
     }
 
-    if (pc.hasCam != 0) {
-        tryCand(p, camVec, parentPred, camVec, tempVec, lamParent, lamCam, lamTemp, pStride, invSz, fast5, isBlackBar, bestV, bestTotal, bestPhoto);
-    }
-
-    if (pc.hasTemporal != 0) {
+    if (pc.hasTemporal != 0 && needFullSearch) {
         tryCand(p, tempVec, parentPred, camVec, tempVec, lamParent, lamCam, lamTemp, pStride, invSz, fast5, isBlackBar, bestV, bestTotal, bestPhoto);
     }
 
-    if (pc.level >= 3) {
+    // Zero-motion candidate (real static HUD/weapon/ADS beats panning background by huge margin,
+    // while periodic textures on a panning camera don't falsely snap to 0!)
+    if (needFullSearch || length(bestV) < 1.5) {
+        float pZero = evalPatchCached(p, vec2(0.0), pStride, invSz, fast5);
+        float zPenalty = (length(camVec) > 0.8 && pc.hasParent != 0) ? 0.015 : 0.0;
+        vec2 dp0 = -parentPred;
+        float reg0 = lamParent * min(sqrt(dot(dp0, dp0) + 0.25), 4.0) + zPenalty;
+        if (lamCam > 0.0) {
+            reg0 += lamCam * min(sqrt(dot(camVec, camVec) + 0.25), 4.0);
+        }
+        if (pZero + reg0 < bestTotal) {
+            bestTotal = pZero + reg0;
+            bestPhoto = pZero;
+            bestV = vec2(0.0);
+        }
+    }
+
+    // Coarse-to-fine discrete local search (NO redundant wide jumps at L2/L1 -> eliminates periodic aliasing!)
+    if (pc.level >= 4) {
         vec2 base4 = bestV;
         for (int dy = -1; dy <= 1; dy++) {
             for (int dx = -1; dx <= 1; dx++) {
@@ -166,7 +196,7 @@ void main() {
             }
         }
     }
-    if (pc.level >= 1) {
+    if (pc.level >= 3) {
         vec2 base2 = bestV;
         for (int dy = -1; dy <= 1; dy++) {
             for (int dx = -1; dx <= 1; dx++) {
@@ -175,9 +205,9 @@ void main() {
             }
         }
     }
-    {
+    if ((pc.level > 0 && bestPhoto > 0.012) || (pc.level == 0 && bestPhoto > 0.018)) {
         vec2 base1 = bestV;
-        if (pc.level == 0) {
+        if (pc.level <= 2) {
             tryCand(p, base1 + vec2(-1.0,  0.0), parentPred, camVec, tempVec, lamParent, lamCam, lamTemp, pStride, invSz, fast5, isBlackBar, bestV, bestTotal, bestPhoto);
             tryCand(p, base1 + vec2( 1.0,  0.0), parentPred, camVec, tempVec, lamParent, lamCam, lamTemp, pStride, invSz, fast5, isBlackBar, bestV, bestTotal, bestPhoto);
             tryCand(p, base1 + vec2( 0.0, -1.0), parentPred, camVec, tempVec, lamParent, lamCam, lamTemp, pStride, invSz, fast5, isBlackBar, bestV, bestTotal, bestPhoto);
@@ -192,52 +222,64 @@ void main() {
         }
     }
 
-    // DIS Inverse-Compositional Gauss-Newton sub-pixel refinement
-    float hxx = fast5 ? 0.015 : 0.018;
-    float hyy = hxx;
-    float hxy = 0.0;
-    vec2 grads[9];
-    float srcI[9];
-    int nTaps = fast5 ? 5 : 9;
-    const vec2 OFF5[5] = vec2[5](vec2(0.0, 0.0), vec2(-1.0, 0.0), vec2(1.0, 0.0), vec2(0.0, -1.0), vec2(0.0, 1.0));
-    const vec2 OFF9[9] = vec2[9](
-        vec2(-1.0, -1.0), vec2(0.0, -1.0), vec2(1.0, -1.0),
-        vec2(-1.0,  0.0), vec2(0.0,  0.0), vec2(1.0,  0.0),
-        vec2(-1.0,  1.0), vec2(0.0,  1.0), vec2(1.0,  1.0)
-    );
+    // Fast 5-tap DIS Inverse-Compositional Gauss-Newton sub-pixel refinement
+    float curPhoto = bestPhoto;
+    if (!isBlackBar && curPhoto > 0.005) {
+        float hxx = 0.016;
+        float hyy = 0.016;
+        float hxy = 0.0;
+        vec2 grads[5];
+        float srcI[5];
+        const vec2 OFF5[5] = vec2[5](vec2(0.0, 0.0), vec2(-1.0, 0.0), vec2(1.0, 0.0), vec2(0.0, -1.0), vec2(0.0, 1.0));
 
-    for (int i = 0; i < nTaps; i++) {
-        vec2 o = fast5 ? OFF5[i] : OFF9[i];
-        vec2 po = p + o;
-        srcI[i] = sampleBlendI(uSrcFeat, po, invSz);
-        float ix = 0.5 * (sampleBlendI(uSrcFeat, po + vec2(1.0, 0.0), invSz) - sampleBlendI(uSrcFeat, po - vec2(1.0, 0.0), invSz));
-        float iy = 0.5 * (sampleBlendI(uSrcFeat, po + vec2(0.0, 1.0), invSz) - sampleBlendI(uSrcFeat, po - vec2(0.0, 1.0), invSz));
-        grads[i] = vec2(ix, iy);
-        hxx += ix * ix;
-        hyy += iy * iy;
-        hxy += ix * iy;
-    }
-    float invDet = 1.0 / max(hxx * hyy - hxy * hxy, 1e-6);
+        float iC  = blendI(gSrc[0]);
+        float iL  = (pStride == 1.0) ? blendI(gSrc[1]) : sampleBlendI(uSrcFeat, p + vec2(-1.0,  0.0), invSz);
+        float iR  = (pStride == 1.0) ? blendI(gSrc[2]) : sampleBlendI(uSrcFeat, p + vec2( 1.0,  0.0), invSz);
+        float iU  = (pStride == 1.0) ? blendI(gSrc[3]) : sampleBlendI(uSrcFeat, p + vec2( 0.0, -1.0), invSz);
+        float iD  = (pStride == 1.0) ? blendI(gSrc[4]) : sampleBlendI(uSrcFeat, p + vec2( 0.0,  1.0), invSz);
+        float iUL = sampleBlendI(uSrcFeat, p + vec2(-1.0, -1.0), invSz);
+        float iUR = sampleBlendI(uSrcFeat, p + vec2( 1.0, -1.0), invSz);
+        float iDL = sampleBlendI(uSrcFeat, p + vec2(-1.0,  1.0), invSz);
+        float iDR = sampleBlendI(uSrcFeat, p + vec2( 1.0,  1.0), invSz);
+        float iL2 = sampleBlendI(uSrcFeat, p + vec2(-2.0,  0.0), invSz);
+        float iR2 = sampleBlendI(uSrcFeat, p + vec2( 2.0,  0.0), invSz);
+        float iU2 = sampleBlendI(uSrcFeat, p + vec2( 0.0, -2.0), invSz);
+        float iD2 = sampleBlendI(uSrcFeat, p + vec2( 0.0,  2.0), invSz);
 
-    float curPhoto = evalPatch(p, bestV, 1.0, invSz, fast5);
-    int disIters = (pc.level <= 1) ? 2 : 1;
-    for (int it = 0; it < disIters; it++) {
-        float bx = 0.0;
-        float by = 0.0;
-        for (int i = 0; i < nTaps; i++) {
-            vec2 o = fast5 ? OFF5[i] : OFF9[i];
-            float di = sampleBlendI(uDstFeat, p + bestV + o, invSz) - srcI[i];
-            bx += grads[i].x * di;
-            by += grads[i].y * di;
+        srcI[0] = iC; grads[0] = vec2(0.5 * (iR - iL),   0.5 * (iD - iU));
+        srcI[1] = iL; grads[1] = vec2(0.5 * (iC - iL2),  0.5 * (iDL - iUL));
+        srcI[2] = iR; grads[2] = vec2(0.5 * (iR2 - iC),  0.5 * (iDR - iUR));
+        srcI[3] = iU; grads[3] = vec2(0.5 * (iUR - iUL), 0.5 * (iC - iU2));
+        srcI[4] = iD; grads[4] = vec2(0.5 * (iDR - iDL), 0.5 * (iD2 - iC));
+
+        for (int i = 0; i < 5; i++) {
+            hxx += grads[i].x * grads[i].x;
+            hyy += grads[i].y * grads[i].y;
+            hxy += grads[i].x * grads[i].y;
         }
-        vec2 delta = vec2(-(hyy * bx - hxy * by), -(-hxy * bx + hxx * by)) * invDet;
-        float dLen = sqrt(dot(delta, delta) + 1e-8);
-        delta *= min(1.0, 0.75 / dLen);
-        vec2 candV = bestV + delta;
-        float candP = evalPatch(p, candV, 1.0, invSz, fast5);
-        if (candP < curPhoto) {
-            bestV = candV;
-            curPhoto = candP;
+        float invDet = 1.0 / max(hxx * hyy - hxy * hxy, 1e-6);
+
+        int disIters = (pc.level == 4 || pc.level == 1) ? 2 : 1;
+        for (int it = 0; it < disIters; it++) {
+            float bx = 0.0;
+            float by = 0.0;
+            for (int i = 0; i < 5; i++) {
+                float di = sampleBlendI(uDstFeat, p + bestV + OFF5[i], invSz) - srcI[i];
+                bx += grads[i].x * di;
+                by += grads[i].y * di;
+            }
+            vec2 delta = vec2(-(hyy * bx - hxy * by), -(-hxy * bx + hxx * by)) * invDet;
+            float dLen = sqrt(dot(delta, delta) + 1e-8);
+            if (dLen < 0.03) break;
+            delta *= min(1.0, 0.75 / dLen);
+            vec2 candV = bestV + delta;
+            float candP = evalPatchCached(p, candV, pStride, invSz, fast5);
+            if (candP < curPhoto) {
+                bestV = candV;
+                curPhoto = candP;
+            } else {
+                break;
+            }
         }
     }
 

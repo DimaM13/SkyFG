@@ -18,7 +18,7 @@ layout(push_constant) uniform PC {
     int pad;
 } pc;
 
-const vec4 W_FEAT = vec4(0.32, 0.48, 0.10, 0.10);
+const vec4 W_FEAT = vec4(0.50, 0.22, 0.14, 0.14);
 
 float patch5(vec2 p, vec2 v, vec2 invSz) {
     vec2 q = p + v;
@@ -39,7 +39,7 @@ void main() {
     vec4 st = texelFetch(uStaticTex, ip, 0);
     float smask = st.r;
     bool isOob = (pc.dir == 0) ? (st.g > 0.5) : (st.b > 0.5);
-    bool need = (isOob || cur.w > 0.68 || (cur.w > 0.58 && cur.z > 0.055)) && (smask <= 0.45);
+    bool need = (isOob || cur.w > 0.65 || (cur.w > 0.55 && cur.z > 0.050)) && (smask <= 0.45);
 
     if (!need) {
         imageStore(uCleanPair, ip, cur);
@@ -54,9 +54,9 @@ void main() {
         ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1),
         ivec2(1, 1), ivec2(-1, 1), ivec2(1, -1), ivec2(-1, -1)
     );
-    const int RADII[4] = int[4](2, 4, 8, 16);
+    const int RADII[3] = int[3](2, 5, 11);
 
-    for (int ri = 0; ri < 4; ri++) {
+    for (int ri = 0; ri < 3; ri++) {
         int r = RADII[ri];
         for (int k = 0; k < 8; k++) {
             ivec2 np = clamp(ip + RAYS[k] * r, ivec2(0), sz - 1);
@@ -67,15 +67,16 @@ void main() {
             if (npair.w < 0.35 && npair.z < 0.055) {
                 vec2 dv = npair.xy - camVec;
                 float bgDist = sqrt(dot(dv, dv) + 1e-4);
-                float wt = exp(-bgDist / 2.5 - 0.12 * float(r));
+                float wt = exp(-bgDist * 0.40 - 0.14 * float(r));
                 numV += wt * npair.xy;
                 denW += wt;
             }
         }
+        if (denW > 1.2) break;
     }
     vec2 bestV = (denW > 1e-5) ? (numV / denW) : camVec;
 
-    bool accept = isOob || (cur.z > 0.055);
+    bool accept = isOob || (cur.z > 0.050);
     if (!accept) {
         float newPhoto = patch5(vec2(ip), bestV, 1.0 / vec2(sz));
         accept = (newPhoto <= cur.z + 0.022);

@@ -15,7 +15,7 @@ constexpr int kMaxFlowScale = 100;
 constexpr int kNumPyramidLevels = 5;
 constexpr int kMaxL0LongSide = 640;
 constexpr int kMinL0LongSide = 160;
-constexpr int kMaxSplatPixels = (1 << 20) - 1;
+constexpr int kMaxSplatPixels = (1 << 18) - 1;
 
 inline uint32_t divUp(int n, int g) {
     return static_cast<uint32_t>(std::max(1, (n + g - 1) / g));
@@ -282,25 +282,46 @@ void SkyFgEngine::transitionTex(
     VkAccessFlags srcAccess,
     VkPipelineStageFlags dstStage,
     VkAccessFlags dstAccess) {
-    VkImageMemoryBarrier b{};
-    b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-    b.oldLayout = tex.layout;
-    b.newLayout = newLayout;
-    b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    b.image = tex.image;
-    b.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-    b.srcAccessMask = (tex.layout == VK_IMAGE_LAYOUT_UNDEFINED) ? 0 : srcAccess;
-    b.dstAccessMask = dstAccess;
+    VkTex* ptr = &tex;
+    transitionTexBatch(cmd, &ptr, 1, newLayout, srcStage, srcAccess, dstStage, dstAccess);
+}
+
+void SkyFgEngine::transitionTexBatch(
+    VkCommandBuffer cmd,
+    VkTex* const* texes,
+    size_t count,
+    VkImageLayout newLayout,
+    VkPipelineStageFlags srcStage,
+    VkAccessFlags srcAccess,
+    VkPipelineStageFlags dstStage,
+    VkAccessFlags dstAccess) {
+    if (count == 0) return;
+    VkImageMemoryBarrier barriers[8]{};
+    VkPipelineStageFlags effSrcStage = 0;
+    for (size_t i = 0; i < count; ++i) {
+        VkTex& tex = *texes[i];
+        VkImageMemoryBarrier& b = barriers[i];
+        b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        b.oldLayout = tex.layout;
+        b.newLayout = newLayout;
+        b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = tex.image;
+        b.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+        const bool fromUndef = (tex.layout == VK_IMAGE_LAYOUT_UNDEFINED);
+        b.srcAccessMask = fromUndef ? 0 : srcAccess;
+        b.dstAccessMask = dstAccess;
+        effSrcStage |= fromUndef ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : srcStage;
+        tex.layout = newLayout;
+    }
     vk_.cmdPipelineBarrier(
         cmd,
-        (tex.layout == VK_IMAGE_LAYOUT_UNDEFINED) ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : srcStage,
+        effSrcStage,
         dstStage,
         0,
         0, nullptr,
         0, nullptr,
-        1, &b);
-    tex.layout = newLayout;
+        static_cast<uint32_t>(count), barriers);
 }
 
 void SkyFgEngine::computeBufferBarrier(VkCommandBuffer cmd) {
@@ -433,7 +454,7 @@ bool SkyFgEngine::init(
         return false;
     }
 
-    // Create all 18 compute pipelines
+    // Create the 15 active compute pipelines (removed redundant splat_clear/tflow_polish/tflow_refine!)
     const VkDescriptorType S = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     const VkDescriptorType I = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
     const VkDescriptorType B = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -447,14 +468,11 @@ bool SkyFgEngine::init(
         !createPipe(skyfg_spv::sf_analyze_pair, skyfg_spv::sf_analyze_pair_size, { S, S, S, S, B, I, I, I }, sizeof(PcSize2), pipeAnalyzePair_) ||
         !createPipe(skyfg_spv::sf_scene_cut, skyfg_spv::sf_scene_cut_size, { S, S, S, I }, sizeof(PcSize2), pipeSceneCut_) ||
         !createPipe(skyfg_spv::sf_occ_inpaint, skyfg_spv::sf_occ_inpaint_size, { S, S, S, S, B, I }, sizeof(PcOccInpaint), pipeOccInpaint_) ||
-        !createPipe(skyfg_spv::sf_splat_clear, skyfg_spv::sf_splat_clear_size, { B }, sizeof(PcSplatClear), pipeSplatClear_) ||
         !createPipe(skyfg_spv::sf_splat_project, skyfg_spv::sf_splat_project_size, { S, S, S, B, B }, sizeof(PcSizeT), pipeSplatProject_) ||
-        !createPipe(skyfg_spv::sf_splat_resolve, skyfg_spv::sf_splat_resolve_size, { S, B, B, I, I }, sizeof(PcSizeT), pipeSplatResolve_) ||
+        !createPipe(skyfg_spv::sf_splat_resolve, skyfg_spv::sf_splat_resolve_size, { S, S, S, B, B, I, I }, sizeof(PcSizeT), pipeSplatResolve_) ||
         !createPipe(skyfg_spv::sf_macro_down, skyfg_spv::sf_macro_down_size, { S, S, S, I, I }, sizeof(PcMacroDown), pipeMacroDown_) ||
         !createPipe(skyfg_spv::sf_tflow_fill, skyfg_spv::sf_tflow_fill_size, { S, S, S, S, S, B, I, I }, sizeof(PcSizeT), pipeTFlowFill_) ||
         !createPipe(skyfg_spv::sf_tflow_clean, skyfg_spv::sf_tflow_clean_size, { S, S, S, S, S, B, I, I }, sizeof(PcSizeT), pipeTFlowClean_) ||
-        !createPipe(skyfg_spv::sf_tflow_polish, skyfg_spv::sf_tflow_polish_size, { S, S, I }, sizeof(PcSize2), pipeTFlowPolish_) ||
-        !createPipe(skyfg_spv::sf_tflow_refine, skyfg_spv::sf_tflow_refine_size, { S, S, S, S, I }, sizeof(PcSizeT), pipeTFlowRefine_) ||
         !createPipe(skyfg_spv::sf_synth_rgba, skyfg_spv::sf_synth_rgba_size, { S, S, S, S, S, I }, sizeof(PcSynthRgba), pipeSynthRgba_) ||
         !createPipe(skyfg_spv::sf_synth_rgba8, skyfg_spv::sf_synth_rgba8_size, { S, S, S, S, S, I }, sizeof(PcSynthRgba), pipeSynthRgba8_)) {
         errOut = "Failed to create one or more SkyFG compute pipelines";
@@ -497,7 +515,6 @@ bool SkyFgEngine::init(
         !createTex(l0.w, l0.h, VK_FORMAT_R16G16B16A16_SFLOAT, rwUsage, tFlowFill_) ||
         !createTex(l0.w, l0.h, VK_FORMAT_R8G8B8A8_UNORM, rwUsage, tMaskFill_) ||
         !createTex(l0.w, l0.h, VK_FORMAT_R16G16B16A16_SFLOAT, rwUsage, tFlowMid_) ||
-        !createTex(l0.w, l0.h, VK_FORMAT_R16G16B16A16_SFLOAT, rwUsage, tFlowClean_) ||
         !createTex(l0.w, l0.h, VK_FORMAT_R8G8B8A8_UNORM, rwUsage, tMaskClean_)) {
         errOut = "Failed to allocate SkyFG working textures";
         cleanup();
@@ -505,7 +522,7 @@ bool SkyFgEngine::init(
     }
 
     const VkDeviceSize metaBytes = 16u * sizeof(float);
-    const VkDeviceSize splatBytes = static_cast<VkDeviceSize>(2 * 5 * l0Pixels_) * sizeof(int32_t);
+    const VkDeviceSize splatBytes = static_cast<VkDeviceSize>(2 * l0Pixels_) * sizeof(uint32_t);
     if (!createBuf(metaBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, metaBuf_) ||
         !createBuf(splatBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
@@ -681,25 +698,29 @@ void SkyFgEngine::recordBuildPyramid(VkCommandBuffer cmd, int slot, VkImageView 
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
     }
 
-    // L0..L4 local-contrast normalization [Y, Y_norm, Cb, Cr]
-    for (int k = 0; k < kNumPyramidLevels; ++k) {
-        VkTex& src = featRaw_[k];
-        VkTex& dst = featPyr_[s][k];
-        transitionTex(cmd, dst, VK_IMAGE_LAYOUT_GENERAL,
+    // L0..L4 local-contrast normalization [Y, Y_norm, Cb, Cr] — ALL 5 levels run in parallel!
+    {
+        VkTex* dsts[kNumPyramidLevels];
+        for (int k = 0; k < kNumPyramidLevels; ++k) dsts[k] = &featPyr_[s][k];
+        transitionTexBatch(cmd, dsts, kNumPyramidLevels, VK_IMAGE_LAYOUT_GENERAL,
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
 
-        VkDescriptorSet set = allocAndUpdateSet(pipeFeatNorm_, { S, I }, {
-            { linearSampler_, src.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
-            { VK_NULL_HANDLE, dst.view, VK_IMAGE_LAYOUT_GENERAL }
-        }, {});
-        PcSize2 pc{ dst.w, dst.h };
         vk_.cmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeFeatNorm_.pipeline);
-        vk_.cmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeFeatNorm_.pipeLayout, 0, 1, &set, 0, nullptr);
-        vk_.cmdPushConstants(cmd, pipeFeatNorm_.pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PcSize2), &pc);
-        vk_.cmdDispatch(cmd, divUp(dst.w, 8), divUp(dst.h, 8), 1);
+        for (int k = 0; k < kNumPyramidLevels; ++k) {
+            VkTex& src = featRaw_[k];
+            VkTex& dst = featPyr_[s][k];
+            VkDescriptorSet set = allocAndUpdateSet(pipeFeatNorm_, { S, I }, {
+                { linearSampler_, src.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+                { VK_NULL_HANDLE, dst.view, VK_IMAGE_LAYOUT_GENERAL }
+            }, {});
+            PcSize2 pc{ dst.w, dst.h };
+            vk_.cmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeFeatNorm_.pipeLayout, 0, 1, &set, 0, nullptr);
+            vk_.cmdPushConstants(cmd, pipeFeatNorm_.pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PcSize2), &pc);
+            vk_.cmdDispatch(cmd, divUp(dst.w, 8), divUp(dst.h, 8), 1);
+        }
 
-        transitionTex(cmd, dst, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        transitionTexBatch(cmd, dsts, kNumPyramidLevels, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
     }
@@ -725,11 +746,13 @@ void SkyFgEngine::recordEstimatePair(VkCommandBuffer cmd, int prevSlot, int curr
         const float fromL0x = static_cast<float>(sz.w) / static_cast<float>(l0.w);
         const float fromL0y = static_cast<float>(sz.h) / static_cast<float>(l0.h);
 
-        auto dispatchSearch = [&](VkTex& srcFeat, VkTex& dstFeat, VkTex& parent, VkTex& temp, VkTex& dstRaw, int dir) {
-            transitionTex(cmd, dstRaw, VK_IMAGE_LAYOUT_GENERAL,
+        {
+            VkTex* raws[2] = { &rawF_[k], &rawB_[k] };
+            transitionTexBatch(cmd, raws, 2, VK_IMAGE_LAYOUT_GENERAL,
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
-
+        }
+        auto dispatchSearch = [&](VkTex& srcFeat, VkTex& dstFeat, VkTex& parent, VkTex& temp, VkTex& dstRaw, int dir) {
             VkDescriptorSet set = allocAndUpdateSet(pipeFlowSearch_, { S, S, S, S, B, I }, {
                 { linearSampler_, srcFeat.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
                 { linearSampler_, dstFeat.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
@@ -758,19 +781,20 @@ void SkyFgEngine::recordEstimatePair(VkCommandBuffer cmd, int prevSlot, int curr
 
         dispatchSearch(pyr0[k], pyr1[k], parentF, prevFieldF_, rawF_[k], 0);
         dispatchSearch(pyr1[k], pyr0[k], parentB, prevFieldB_, rawB_[k], 1);
+        if (stampFn_) stampFn_(stampUser_, cmd, k == 0 ? "search_L0" : (k == 1 ? "search_L1" : "search_L234"));
 
-        transitionTex(cmd, rawF_[k], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
-        transitionTex(cmd, rawB_[k], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
-
-        auto dispatchFilter = [&](VkTex& rawFlow, VkTex& srcFeat, VkTex& dstFeat, VkTex& dstFilt) {
-            transitionTex(cmd, dstFilt, VK_IMAGE_LAYOUT_GENERAL,
+        {
+            VkTex* raws[2] = { &rawF_[k], &rawB_[k] };
+            transitionTexBatch(cmd, raws, 2, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+            VkTex* filts[2] = { &filtF_[k], &filtB_[k] };
+            transitionTexBatch(cmd, filts, 2, VK_IMAGE_LAYOUT_GENERAL,
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+        }
 
+        auto dispatchFilter = [&](VkTex& rawFlow, VkTex& srcFeat, VkTex& dstFeat, VkTex& dstFilt) {
             VkDescriptorSet set = allocAndUpdateSet(pipeFlowFilter_, { S, S, S, I }, {
                 { linearSampler_, rawFlow.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
                 { linearSampler_, srcFeat.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
@@ -786,15 +810,17 @@ void SkyFgEngine::recordEstimatePair(VkCommandBuffer cmd, int prevSlot, int curr
 
         dispatchFilter(rawF_[k], pyr0[k], pyr1[k], filtF_[k]);
         dispatchFilter(rawB_[k], pyr1[k], pyr0[k], filtB_[k]);
+        if (stampFn_) stampFn_(stampUser_, cmd, k == 0 ? "filter_L0" : (k == 1 ? "filter_L1" : "filter_L234"));
 
-        transitionTex(cmd, filtF_[k], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
-        transitionTex(cmd, filtB_[k], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+        {
+            VkTex* filts[2] = { &filtF_[k], &filtB_[k] };
+            transitionTexBatch(cmd, filts, 2, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+        }
 
-        if (k == kNumPyramidLevels - 2 || k == kNumPyramidLevels - 3) {
+        // Compute global camera motion at L4 (coarse, alias-free!) and refine at L2!
+        if (k == kNumPyramidLevels - 1 || k == kNumPyramidLevels - 3) {
             const float toL0x = static_cast<float>(l0.w) / static_cast<float>(sz.w);
             const float toL0y = static_cast<float>(l0.h) / static_cast<float>(sz.h);
 
@@ -822,13 +848,8 @@ void SkyFgEngine::recordEstimatePair(VkCommandBuffer cmd, int prevSlot, int curr
 
     // Stage 4A: FB occlusion, border flags, and static HUD / subtitle lock
     {
-        transitionTex(cmd, pairRawF_, VK_IMAGE_LAYOUT_GENERAL,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
-        transitionTex(cmd, pairRawB_, VK_IMAGE_LAYOUT_GENERAL,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
-        transitionTex(cmd, staticTex_, VK_IMAGE_LAYOUT_GENERAL,
+        VkTex* stage4a[3] = { &pairRawF_, &pairRawB_, &staticTex_ };
+        transitionTexBatch(cmd, stage4a, 3, VK_IMAGE_LAYOUT_GENERAL,
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
 
@@ -848,21 +869,17 @@ void SkyFgEngine::recordEstimatePair(VkCommandBuffer cmd, int prevSlot, int curr
         vk_.cmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeAnalyzePair_.pipeLayout, 0, 1, &set, 0, nullptr);
         vk_.cmdPushConstants(cmd, pipeAnalyzePair_.pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PcSize2), &pc);
         vk_.cmdDispatch(cmd, divUp(l0.w, 8), divUp(l0.h, 8), 1);
+        if (stampFn_) stampFn_(stampUser_, cmd, "analyze_pair");
 
-        transitionTex(cmd, pairRawF_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
-        transitionTex(cmd, pairRawB_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
-        transitionTex(cmd, staticTex_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        transitionTexBatch(cmd, stage4a, 3, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
     }
 
-    // Stage 4B & 4C: Dual-signal scene cut + smooth 8-ray occlusion inpainting
+    // Stage 4B & 4C: Dual-signal scene cut + smooth 8-ray occlusion inpainting (parallel!)
     {
-        transitionTex(cmd, sceneTex_, VK_IMAGE_LAYOUT_GENERAL,
+        VkTex* stage4bc[3] = { &sceneTex_, &pairCleanF_, &pairCleanB_ };
+        transitionTexBatch(cmd, stage4bc, 3, VK_IMAGE_LAYOUT_GENERAL,
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
 
@@ -879,10 +896,6 @@ void SkyFgEngine::recordEstimatePair(VkCommandBuffer cmd, int prevSlot, int curr
         vk_.cmdDispatch(cmd, 1, 1, 1);
 
         auto dispatchOcc = [&](VkTex& rawPair, VkTex& srcFeat, VkTex& dstFeat, VkTex& cleanPair, int dir) {
-            transitionTex(cmd, cleanPair, VK_IMAGE_LAYOUT_GENERAL,
-                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
-                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
-
             VkDescriptorSet set = allocAndUpdateSet(pipeOccInpaint_, { S, S, S, S, B, I }, {
                 { linearSampler_, rawPair.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
                 { linearSampler_, staticTex_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
@@ -901,14 +914,9 @@ void SkyFgEngine::recordEstimatePair(VkCommandBuffer cmd, int prevSlot, int curr
 
         dispatchOcc(pairRawF_, pyr0[0], pyr1[0], pairCleanF_, 0);
         dispatchOcc(pairRawB_, pyr1[0], pyr0[0], pairCleanB_, 1);
+        if (stampFn_) stampFn_(stampUser_, cmd, "scene+occ");
 
-        transitionTex(cmd, sceneTex_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
-        transitionTex(cmd, pairCleanF_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
-        transitionTex(cmd, pairCleanB_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        transitionTexBatch(cmd, stage4bc, 3, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
     }
@@ -933,18 +941,16 @@ void SkyFgEngine::recordSynthesize(
     VkTex& feat0L0 = featPyr_[prevSlot & 1][0];
     VkTex& feat1L0 = featPyr_[currSlot & 1][0];
 
-    // Stage 5A: Clear SoftSplat int32 SSBO (barrier first for multi-frame 3x/4x batches on same queue)
+    // Stage 5A: Fast GPU DMA zero-fill of SoftSplat int32 SSBO (no extra compute shader!)
     {
-        computeBufferBarrier(cmd);
-        const int splatCount = 2 * 5 * l0Pixels_;
-        VkDescriptorSet set = allocAndUpdateSet(pipeSplatClear_, { B }, {}, {
-            { splatBuf_.buffer, 0, splatBuf_.size }
-        });
-        PcSplatClear pc{ splatCount };
-        vk_.cmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeSplatClear_.pipeline);
-        vk_.cmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeSplatClear_.pipeLayout, 0, 1, &set, 0, nullptr);
-        vk_.cmdPushConstants(cmd, pipeSplatClear_.pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PcSplatClear), &pc);
-        vk_.cmdDispatch(cmd, divUp(splatCount, 64), 1, 1);
+        VkMemoryBarrier mb{};
+        mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        mb.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        vk_.cmdPipelineBarrier(cmd,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            0, 1, &mb, 0, nullptr, 0, nullptr);
+        vk_.cmdFillBuffer(cmd, splatBuf_.buffer, 0, splatBuf_.size, 0);
         computeBufferBarrier(cmd);
     }
 
@@ -964,19 +970,20 @@ void SkyFgEngine::recordSynthesize(
         vk_.cmdPushConstants(cmd, pipeSplatProject_.pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PcSizeT), &pc);
         vk_.cmdDispatch(cmd, divUp(l0.w, 8), divUp(l0.h, 8), 1);
         computeBufferBarrier(cmd);
+        if (stampFn_) stampFn_(stampUser_, cmd, "splat_proj");
     }
 
-    // Stage 5C: Resolve raw SoftSplat cells
+    // Stage 5C: Resolve raw SoftSplat cells (batched barriers!)
     {
-        transitionTex(cmd, tFlowRaw_, VK_IMAGE_LAYOUT_GENERAL,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
-        transitionTex(cmd, tMaskRaw_, VK_IMAGE_LAYOUT_GENERAL,
+        VkTex* outs[2] = { &tFlowRaw_, &tMaskRaw_ };
+        transitionTexBatch(cmd, outs, 2, VK_IMAGE_LAYOUT_GENERAL,
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
 
-        VkDescriptorSet set = allocAndUpdateSet(pipeSplatResolve_, { S, B, B, I, I }, {
+        VkDescriptorSet set = allocAndUpdateSet(pipeSplatResolve_, { S, S, S, B, B, I, I }, {
             { linearSampler_, staticTex_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+            { linearSampler_, pairCleanF_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+            { linearSampler_, pairCleanB_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
             { VK_NULL_HANDLE, tFlowRaw_.view, VK_IMAGE_LAYOUT_GENERAL },
             { VK_NULL_HANDLE, tMaskRaw_.view, VK_IMAGE_LAYOUT_GENERAL }
         }, {
@@ -988,22 +995,18 @@ void SkyFgEngine::recordSynthesize(
         vk_.cmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeSplatResolve_.pipeLayout, 0, 1, &set, 0, nullptr);
         vk_.cmdPushConstants(cmd, pipeSplatResolve_.pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PcSizeT), &pc);
         vk_.cmdDispatch(cmd, divUp(l0.w, 8), divUp(l0.h, 8), 1);
+        if (stampFn_) stampFn_(stampUser_, cmd, "splat_resolve");
 
-        transitionTex(cmd, tFlowRaw_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
-        transitionTex(cmd, tMaskRaw_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        transitionTexBatch(cmd, outs, 2, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
     }
 
-    // Stage 5D: 2-level overlapping Gaussian MacroFlow (L0 -> L0/4 -> L0/8)
+    // Stage 5D: 2-level fast 4-tap bilinear MacroFlow (L0 -> L0/4 -> L0/8, batched barriers!)
     {
         auto dispatchMacro = [&](VkTex& flowIn, VkTex& weightIn, VkTex& flowOut, VkTex& weightOut, int firstPass) {
-            transitionTex(cmd, flowOut, VK_IMAGE_LAYOUT_GENERAL,
-                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
-                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
-            transitionTex(cmd, weightOut, VK_IMAGE_LAYOUT_GENERAL,
+            VkTex* outs[2] = { &flowOut, &weightOut };
+            transitionTexBatch(cmd, outs, 2, VK_IMAGE_LAYOUT_GENERAL,
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
 
@@ -1020,24 +1023,20 @@ void SkyFgEngine::recordSynthesize(
             vk_.cmdPushConstants(cmd, pipeMacroDown_.pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PcMacroDown), &pc);
             vk_.cmdDispatch(cmd, divUp(flowOut.w, 8), divUp(flowOut.h, 8), 1);
 
-            transitionTex(cmd, flowOut, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
-                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
-            transitionTex(cmd, weightOut, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            transitionTexBatch(cmd, outs, 2, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
         };
 
         dispatchMacro(tFlowRaw_, tMaskRaw_, macroF1_, macroW1_, 1);
         dispatchMacro(macroF1_, macroW1_, macroF2_, macroW2_, 0);
+        if (stampFn_) stampFn_(stampUser_, cmd, "macro_down");
     }
 
-    // Stage 5E: Circular Euclidean hole-fill blended into C2 MacroFlow
+    // Stage 5E: Circular Euclidean hole-fill blended into MacroFlow
     {
-        transitionTex(cmd, tFlowFill_, VK_IMAGE_LAYOUT_GENERAL,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
-        transitionTex(cmd, tMaskFill_, VK_IMAGE_LAYOUT_GENERAL,
+        VkTex* outs[2] = { &tFlowFill_, &tMaskFill_ };
+        transitionTexBatch(cmd, outs, 2, VK_IMAGE_LAYOUT_GENERAL,
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
 
@@ -1057,21 +1056,17 @@ void SkyFgEngine::recordSynthesize(
         vk_.cmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeTFlowFill_.pipeLayout, 0, 1, &set, 0, nullptr);
         vk_.cmdPushConstants(cmd, pipeTFlowFill_.pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PcSizeT), &pc);
         vk_.cmdDispatch(cmd, divUp(l0.w, 8), divUp(l0.h, 8), 1);
+        if (stampFn_) stampFn_(stampUser_, cmd, "tflow_fill");
 
-        transitionTex(cmd, tFlowFill_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
-        transitionTex(cmd, tMaskFill_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        transitionTexBatch(cmd, outs, 2, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
     }
 
-    // Stage 5F: Chaos-adaptive 3x3 circular bilateral + MacroFlow fusion
+    // Stage 5F: Edge-preserving 3x3 bilateral clean (polish pass removed to keep weapon/HUD silhouettes razor-sharp!)
     {
-        transitionTex(cmd, tFlowMid_, VK_IMAGE_LAYOUT_GENERAL,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
-        transitionTex(cmd, tMaskClean_, VK_IMAGE_LAYOUT_GENERAL,
+        VkTex* outs[2] = { &tFlowMid_, &tMaskClean_ };
+        transitionTexBatch(cmd, outs, 2, VK_IMAGE_LAYOUT_GENERAL,
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
 
@@ -1091,68 +1086,20 @@ void SkyFgEngine::recordSynthesize(
         vk_.cmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeTFlowClean_.pipeLayout, 0, 1, &set, 0, nullptr);
         vk_.cmdPushConstants(cmd, pipeTFlowClean_.pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PcSizeT), &pc);
         vk_.cmdDispatch(cmd, divUp(l0.w, 8), divUp(l0.h, 8), 1);
+        if (stampFn_) stampFn_(stampUser_, cmd, "tflow_clean");
 
-        transitionTex(cmd, tFlowMid_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
-        transitionTex(cmd, tMaskClean_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
-    }
-
-    // Stage 5F2: Lightweight chaos-gated circular polish
-    {
-        transitionTex(cmd, tFlowFill_, VK_IMAGE_LAYOUT_GENERAL,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
-
-        VkDescriptorSet set = allocAndUpdateSet(pipeTFlowPolish_, { S, S, I }, {
-            { linearSampler_, tFlowMid_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
-            { linearSampler_, tMaskClean_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
-            { VK_NULL_HANDLE, tFlowFill_.view, VK_IMAGE_LAYOUT_GENERAL }
-        }, {});
-        PcSize2 pc{ l0.w, l0.h };
-        vk_.cmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeTFlowPolish_.pipeline);
-        vk_.cmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeTFlowPolish_.pipeLayout, 0, 1, &set, 0, nullptr);
-        vk_.cmdPushConstants(cmd, pipeTFlowPolish_.pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PcSize2), &pc);
-        vk_.cmdDispatch(cmd, divUp(l0.w, 8), divUp(l0.h, 8), 1);
-
-        transitionTex(cmd, tFlowFill_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        transitionTexBatch(cmd, outs, 2, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
     }
 
-    // Stage 5G: Direct time-t symmetric sub-pixel refinement
-    {
-        transitionTex(cmd, tFlowClean_, VK_IMAGE_LAYOUT_GENERAL,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
-
-        VkDescriptorSet set = allocAndUpdateSet(pipeTFlowRefine_, { S, S, S, S, I }, {
-            { linearSampler_, tFlowFill_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
-            { linearSampler_, tMaskClean_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
-            { linearSampler_, feat0L0.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
-            { linearSampler_, feat1L0.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
-            { VK_NULL_HANDLE, tFlowClean_.view, VK_IMAGE_LAYOUT_GENERAL }
-        }, {});
-        PcSizeT pc{ l0.w, l0.h, t, 0.0f };
-        vk_.cmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeTFlowRefine_.pipeline);
-        vk_.cmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeTFlowRefine_.pipeLayout, 0, 1, &set, 0, nullptr);
-        vk_.cmdPushConstants(cmd, pipeTFlowRefine_.pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PcSizeT), &pc);
-        vk_.cmdDispatch(cmd, divUp(l0.w, 8), divUp(l0.h, 8), 1);
-
-        transitionTex(cmd, tFlowClean_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
-    }
-
-    // Stage 6: Zero-Copy Native-Resolution RGBA / HDR Catmull-Rom Synthesis + Gaming HUD/Crosshair Lock
+    // Stage 6: Zero-Copy Native-Resolution RGBA / HDR Synthesis (reads tFlowMid_ directly — skips heavy tflow_refine!)
     {
         const ComputePipe& synthPipe = outIsRgba8 ? pipeSynthRgba8_ : pipeSynthRgba_;
         VkDescriptorSet set = allocAndUpdateSet(synthPipe, { S, S, S, S, S, I }, {
             { linearSampler_, prevRgbaView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
             { linearSampler_, currRgbaView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
-            { linearSampler_, tFlowClean_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+            { linearSampler_, tFlowMid_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
             { linearSampler_, tMaskClean_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
             { nearestSampler_, sceneTex_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
             { VK_NULL_HANDLE, outView, VK_IMAGE_LAYOUT_GENERAL }
@@ -1169,6 +1116,7 @@ void SkyFgEngine::recordSynthesize(
         vk_.cmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, synthPipe.pipeLayout, 0, 1, &set, 0, nullptr);
         vk_.cmdPushConstants(cmd, synthPipe.pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PcSynthRgba), &pc);
         vk_.cmdDispatch(cmd, divUp(cfg_.width, 16), divUp(cfg_.height, 16), 1);
+        if (stampFn_) stampFn_(stampUser_, cmd, "synth_rgba");
     }
 }
 

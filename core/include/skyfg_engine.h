@@ -110,6 +110,13 @@ public:
         VkImageView outView,
         bool outIsRgba8 = false);
 
+    // Optional per-pass GPU timestamp hook (nullptr = zero overhead in production)
+    using StageStampFn = void (*)(void* user, VkCommandBuffer cmd, const char* stageName);
+    void setStageStampHook(StageStampFn fn, void* user) {
+        stampFn_ = fn;
+        stampUser_ = user;
+    }
+
     const EngineConfig& config() const { return cfg_; }
     int l0Width() const { return pyr_[0].w; }
     int l0Height() const { return pyr_[0].h; }
@@ -155,6 +162,16 @@ private:
     void transitionTex(
         VkCommandBuffer cmd,
         VkTex& tex,
+        VkImageLayout newLayout,
+        VkPipelineStageFlags srcStage,
+        VkAccessFlags srcAccess,
+        VkPipelineStageFlags dstStage,
+        VkAccessFlags dstAccess);
+
+    void transitionTexBatch(
+        VkCommandBuffer cmd,
+        VkTex* const* texes,
+        size_t count,
         VkImageLayout newLayout,
         VkPipelineStageFlags srcStage,
         VkAccessFlags srcAccess,
@@ -246,6 +263,8 @@ private:
     bool hasTemporalPrior_ = false;
     bool needsInitClear_ = true;
     bool initialized_ = false;
+    StageStampFn stampFn_ = nullptr;
+    void* stampUser_ = nullptr;
 };
 
 } // namespace skyfg

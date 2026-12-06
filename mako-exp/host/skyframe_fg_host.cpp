@@ -3,9 +3,10 @@
  * skyframe-fg-host — Native SkyFrame Fluid Cinema Frame Generation Host
  * implementing MAKO Renderer v5.5.0's mako-fg-host IPC protocol (hostProtocol = 3).
  *
- * Runs our 18-shader Vulkan 1.2 SkyFrame Fluid Cinema optical-flow + SoftSplat +
- * MacroFlow + Catmull-Rom + Gaming HUD/Crosshair Protection engine directly on
- * MAKO's external Vulkan opaque-FD images and shared timeline semaphore!
+ * Runs our Vulkan 1.2 SkyFrame Fluid Cinema v2.0.2 optical-flow + Visibility
+ * Z-Buffer Splat + Edge-Aware Bilinear + Universal Anti-Ghosting HUD/Crosshair/Weapon
+ * Protection engine directly on MAKO's external Vulkan opaque-FD images and shared
+ * timeline semaphore!
  *
  * Transport / Renderer base: MAKO v5.5.0 (GPL-3.0-or-later, Eugenio Segala & contributors).
  */
@@ -1125,7 +1126,7 @@ int main() {
     if (!vkOk) {
         hostLog("Vulkan init error: " + initErr);
     } else {
-        hostLog("Started SkyFrame FG Host v2.0.0 (" + std::to_string(vkInst.gpuInfos.size()) + " GPU(s))");
+        hostLog("Started SkyFrame FG Host v2.0.2 (" + std::to_string(vkInst.gpuInfos.size()) + " GPU(s))");
     }
 
     std::vector<std::shared_ptr<GpuDevice>> devices(vkInst.physDevs.size());
@@ -1156,7 +1157,7 @@ int main() {
             Reply rep{};
             rep.first = kHostProtocol;
             rep.second = sizeof(Request);
-            std::snprintf(rep.text, sizeof(rep.text), "SkyFrame Fluid Cinema v2.0");
+            std::snprintf(rep.text, sizeof(rep.text), "SkyFrame Fluid Cinema v2.0.2");
             send(kHostDescriptor, &rep, kReplyHeader + std::strlen(rep.text) + 1, MSG_NOSIGNAL);
         } else if (req.op == OpDevices) {
             if (!vkOk) {

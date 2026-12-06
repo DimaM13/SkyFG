@@ -21,19 +21,8 @@ layout(push_constant) uniform PC {
 } pc;
 
 vec4 sampleMacroSmooth(vec2 uv, vec4 camFlow) {
-    vec2 d = 0.40 / vec2(textureSize(uMacroF, 0));
-    vec4 mf = 0.25 * (
-        texture(uMacroF, uv + vec2(-d.x, -d.y)) +
-        texture(uMacroF, uv + vec2( d.x, -d.y)) +
-        texture(uMacroF, uv + vec2(-d.x,  d.y)) +
-        texture(uMacroF, uv + vec2( d.x,  d.y))
-    );
-    float mw = 0.25 * (
-        texture(uMacroW, uv + vec2(-d.x, -d.y)).r +
-        texture(uMacroW, uv + vec2( d.x, -d.y)).r +
-        texture(uMacroW, uv + vec2(-d.x,  d.y)).r +
-        texture(uMacroW, uv + vec2( d.x,  d.y)).r
-    );
+    vec4 mf = texture(uMacroF, uv);
+    float mw = texture(uMacroW, uv).r;
     return (mw > 1e-4) ? (mf / mw) : camFlow;
 }
 
@@ -43,34 +32,50 @@ void main() {
     if (ip.x >= sz.x || ip.y >= sz.y) return;
 
     float smHere = texelFetch(uStaticTex, ip, 0).r;
+    vec4 cF = texelFetch(uTFlowFill, ip, 0);
+    vec4 cM = texelFetch(uTMaskFill, ip, 0);
+
+    // Track 3x3 motion/static discontinuity ONCE at L0 so full-res synth skips 3x textureGather!
+    vec2 fMin = cF.xy;
+    vec2 fMax = cF.xy;
+    float sMin = smHere;
+    float sMax = smHere;
+
     if (smHere > 0.45) {
+        // Check if this static texel borders a moving texel (for razor-sharp full-res boundary snap!)
+        for (int dy = -1; dy <= 1; dy++) {
+            for (int dx = -1; dx <= 1; dx++) {
+                if (dx == 0 && dy == 0) continue;
+                ivec2 np = clamp(ip + ivec2(dx, dy), ivec2(0), sz - 1);
+                float ns = texelFetch(uStaticTex, np, 0).r;
+                sMin = min(sMin, ns);
+                sMax = max(sMax, ns);
+            }
+        }
+        float packedZ = ((sMax - sMin) > 0.25) ? 0.50 : 0.0;
         imageStore(uTFlowMid, ip, vec4(0.0));
-        imageStore(uTMaskClean, ip, vec4(1.0, 1.0, 0.0, smHere));
+        imageStore(uTMaskClean, ip, vec4(1.0, 1.0, packedZ, smHere));
         return;
     }
 
-    vec4 cF = texelFetch(uTFlowFill, ip, 0);
-    vec4 cM = texelFetch(uTMaskFill, ip, 0);
-    // Chaos-adaptive circular bilateral: tight 1.15 on crisp edges, silky 4.2 on fast broken slashes
-    float sig = 1.15 + 3.05 * clamp((cM.z - 0.10) * 1.6, 0.0, 1.0);
+    float sig = 0.85 + 1.15 * clamp((cM.z - 0.25) * 1.5, 0.0, 1.0);
     float inv2s2 = 1.0 / (2.0 * sig * sig);
 
     vec4 numF = vec4(0.0);
     vec3 numM = vec3(0.0);
     float den = 0.0;
-    vec4 fMin3 = cF;
-    vec4 fMax3 = cF;
-    float chBox3 = 0.0;
 
     for (int dy = -1; dy <= 1; dy++) {
         for (int dx = -1; dx <= 1; dx++) {
             ivec2 np = clamp(ip + ivec2(dx, dy), ivec2(0), sz - 1);
-            vec4 nf = texelFetch(uTFlowFill, np, 0);
             vec4 nm = texelFetch(uTMaskFill, np, 0);
-            fMin3 = min(fMin3, nf);
-            fMax3 = max(fMax3, nf);
-            float spW = (dx == 0 && dy == 0) ? 2.0 : ((dx == 0 || dy == 0) ? 1.0 : 0.70);
-            chBox3 += spW * nm.z;
+            sMin = min(sMin, nm.w);
+            sMax = max(sMax, nm.w);
+            if (nm.w > 0.45) continue;
+            vec4 nf = texelFetch(uTFlowFill, np, 0);
+            fMin = min(fMin, nf.xy);
+            fMax = max(fMax, nf.xy);
+            float spW = (dx == 0 && dy == 0) ? 2.5 : ((dx == 0 || dy == 0) ? 1.0 : 0.65);
             vec4 d = nf - cF;
             float dv2 = dot(d, d);
             float wt = exp(-dv2 * inv2s2) * spW;
@@ -79,27 +84,24 @@ void main() {
             den += wt;
         }
     }
-    vec4 cleanF = numF / max(den, 1e-6);
-    vec3 cleanM = numM / max(den, 1e-6);
-    chBox3 *= (1.0 / 8.8);
+    vec4 cleanF = (den > 1e-6) ? (numF / den) : cF;
+    vec3 cleanM = (den > 1e-6) ? (numM / den) : cM.xyz;
 
-    // Anti-cliff macroFlow fusion: smooths torn +/-40px jigsaw cliffs into C2 fluid motion
-    vec4 sp = fMax3 - fMin3;
-    float tearSpread = max(max(sp.x, sp.y), max(sp.z, sp.w));
-    float tearUncertain = clamp((tearSpread - 3.5) / 8.0, 0.0, 1.0) * clamp((cleanM.z - 0.15) / 0.30, 0.0, 1.0);
-    float tearCliff = clamp((tearSpread - 12.0) / 12.0, 0.0, 1.0);
-    float chaosEff = clamp(max(max(max(cleanM.z, chBox3), tearUncertain), tearCliff), 0.0, 1.0);
-
-    float wMac = smoothstep(0.22, 0.64, chaosEff);
+    float occAsym = abs(cleanM.x - cleanM.y);
+    float chaosEff = clamp(cleanM.z * (1.0 - 0.80 * smoothstep(0.25, 0.65, occAsym)), 0.0, 1.0);
+    float wMac = smoothstep(0.55, 0.90, chaosEff);
     if (wMac > 0.001) {
         vec2 uv = (vec2(ip) + 0.5) / vec2(sz);
         vec4 camFlow = vec4(-pc.t * cam.xy, -(1.0 - pc.t) * cam.zw);
         vec4 macroFlow = sampleMacroSmooth(uv, camFlow);
         cleanF = mix(cleanF, macroFlow, wMac);
-        cleanM.x = mix(cleanM.x, 0.85, wMac);
-        cleanM.y = mix(cleanM.y, 0.85, wMac);
     }
 
+    // Pack [isBoundary (bit at +0.50)] + [chaosEff * 0.48] into uTMaskClean.z
+    float flowSpreadL0 = max(fMax.x - fMin.x, fMax.y - fMin.y);
+    bool isBoundary = (flowSpreadL0 > 0.65) || ((sMax - sMin) > 0.20);
+    float packedZ = chaosEff * 0.48 + (isBoundary ? 0.50 : 0.0);
+
     imageStore(uTFlowMid, ip, cleanF);
-    imageStore(uTMaskClean, ip, vec4(clamp(cleanM.x, 0.0, 1.0), clamp(cleanM.y, 0.0, 1.0), chaosEff, smHere));
+    imageStore(uTMaskClean, ip, vec4(clamp(cleanM.x, 0.0, 1.0), clamp(cleanM.y, 0.0, 1.0), packedZ, smHere));
 }

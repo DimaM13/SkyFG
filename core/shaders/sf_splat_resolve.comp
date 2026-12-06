@@ -3,14 +3,16 @@
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) uniform sampler2D uStaticTex;
-layout(std430, set = 0, binding = 1) readonly buffer MetaBuf {
+layout(set = 0, binding = 1) uniform sampler2D uCleanF;
+layout(set = 0, binding = 2) uniform sampler2D uCleanB;
+layout(std430, set = 0, binding = 3) readonly buffer MetaBuf {
     vec4 cam;
 };
-layout(std430, set = 0, binding = 2) readonly buffer SplatBuf {
-    int splatData[];
+layout(std430, set = 0, binding = 4) readonly buffer SplatBuf {
+    uint splatData[];
 };
-layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D uTFlowRaw;
-layout(set = 0, binding = 4, rgba8) uniform writeonly image2D uTMaskRaw;
+layout(set = 0, binding = 5, rgba16f) uniform writeonly image2D uTFlowRaw;
+layout(set = 0, binding = 6, rgba8) uniform writeonly image2D uTMaskRaw;
 
 layout(push_constant) uniform PC {
     int sizeX;
@@ -32,82 +34,89 @@ void main() {
 
     int nPix = pc.sizeX * pc.sizeY;
     int flatIdx = ip.y * pc.sizeX + ip.x;
-    int b0 = flatIdx * 5;
-    int b1 = (nPix + flatIdx) * 5;
-
-    float aw0 = float(splatData[b0 + 0]);
-    float aw1 = float(splatData[b1 + 0]);
-    bool has0 = (aw0 > 0.5);
-    bool has1 = (aw1 > 0.5);
+    uint k0 = splatData[flatIdx];
+    uint k1 = splatData[nPix + flatIdx];
+    bool has0 = (k0 != 0u);
+    bool has1 = (k1 != 0u);
 
     if (!has0 && !has1) {
-        // Mark empty hole cleanly via trust0 = trust1 = 0.0 (filled by Stage 5E with macroFlow)
         imageStore(uTFlowRaw, ip, vec4(0.0));
         imageStore(uTMaskRaw, ip, vec4(0.0, 0.0, 0.72, 0.85));
         return;
     }
 
-    float d0 = max(aw0, 1.0);
-    float d1 = max(aw1, 1.0);
-    vec2 v01 = has0 ? vec2(float(splatData[b0 + 1]), float(splatData[b0 + 2])) / (d0 * 16.0) : vec2(0.0);
-    vec2 v10 = has1 ? vec2(float(splatData[b1 + 1]), float(splatData[b1 + 2])) / (d1 * 16.0) : vec2(0.0);
-    float o0 = has0 ? clamp(float(splatData[b0 + 3]) / (d0 * 256.0), 0.0, 1.0) : 1.0;
-    float o1 = has1 ? clamp(float(splatData[b1 + 3]) / (d1 * 256.0), 0.0, 1.0) : 1.0;
-    float ph0 = has0 ? clamp(float(splatData[b0 + 4]) / (d0 * 256.0), 0.0, 1.0) : 0.25;
-    float ph1 = has1 ? clamp(float(splatData[b1 + 4]) / (d1 * 256.0), 0.0, 1.0) : 0.25;
+    vec2 v01 = vec2(0.0);
+    float ph0 = 0.25, o0 = 1.0, p0Score = 0.0;
+    if (has0) {
+        uint idx0 = k0 & 0x3FFFFu;
+        p0Score = float(k0 >> 18u);
+        ivec2 s0 = ivec2(int(idx0) % pc.sizeX, int(idx0) / pc.sizeX);
+        vec4 pf = texelFetch(uCleanF, s0, 0);
+        v01 = pf.xy;
+        ph0 = clamp(pf.z, 0.0, 1.0);
+        o0 = clamp(pf.w, 0.0, 1.0);
+    }
+
+    vec2 v10 = vec2(0.0);
+    float ph1 = 0.25, o1 = 1.0, p1Score = 0.0;
+    if (has1) {
+        uint idx1 = k1 & 0x3FFFFu;
+        p1Score = float(k1 >> 18u);
+        ivec2 s1 = ivec2(int(idx1) % pc.sizeX, int(idx1) / pc.sizeX);
+        vec4 pb = texelFetch(uCleanB, s1, 0);
+        v10 = pb.xy;
+        ph1 = clamp(pb.z, 0.0, 1.0);
+        o1 = clamp(pb.w, 0.0, 1.0);
+    }
 
     vec2 ft0, ft1;
     float trust0, trust1, chaosRaw, brokenCell;
 
     if (has0 && has1) {
         float magMax = max(length(v01), length(v10));
-        float disagree = length(v01 + v10) / (0.15 * magMax + 1.5);
-        float logDiff = log(aw0 + 1.0) - log(aw1 + 1.0);
-        float dom0 = 1.0 / (1.0 + exp(-clamp(logDiff * 1.4, -8.0, 8.0)));
-        float conflictW = clamp((disagree - 0.70) / 0.80, 0.0, 1.0);
+        float disagree = length(v01 + v10) / (0.14 * magMax + 1.25);
+        float conflictW = clamp((disagree - 0.55) / 0.65, 0.0, 1.0);
 
+        bool win0 = (p0Score >= p1Score);
         vec2 ft0Base = -pc.t * v01;
         vec2 ft1Base = -(1.0 - pc.t) * v10;
-        vec2 ft0Conf = dom0 * (-pc.t * v01) + (1.0 - dom0) * (pc.t * v10);
-        vec2 ft1Conf = dom0 * ((1.0 - pc.t) * v01) + (1.0 - dom0) * (-(1.0 - pc.t) * v10);
-        ft0 = mix(ft0Base, ft0Conf, conflictW);
-        ft1 = mix(ft1Base, ft1Conf, conflictW);
+        vec2 ft0Win = win0 ? (-pc.t * v01) : (pc.t * v10);
+        vec2 ft1Win = win0 ? ((1.0 - pc.t) * v01) : (-(1.0 - pc.t) * v10);
+        ft0 = mix(ft0Base, ft0Win, conflictW);
+        ft1 = mix(ft1Base, ft1Win, conflictW);
 
-        bool vis0Only = (conflictW < 0.5 && o0 > 0.62 && ph0 > 0.055 && o1 < 0.35);
-        bool vis1Only = (conflictW < 0.5 && o1 > 0.62 && ph1 > 0.055 && o0 < 0.35);
-        float t0Base = clamp(1.0 - 0.60 * max(o0 - 0.32, 0.0), 0.12, 1.0);
-        float t1Base = clamp(1.0 - 0.60 * max(o1 - 0.32, 0.0), 0.12, 1.0);
-        if (vis0Only) {
-            t0Base = 1.0;
-            t1Base = 0.05;
-        } else if (vis1Only) {
-            t0Base = 0.05;
-            t1Base = 1.0;
-        }
-        trust0 = mix(t0Base, clamp(dom0, 0.05, 1.0), conflictW);
-        trust1 = mix(t1Base, clamp(1.0 - dom0, 0.05, 1.0), conflictW);
+        // Decisive disocclusion trust:
+        //   o0 high & o1 low -> visible in Frame 0 only -> trust0 = 1, trust1 = 0!
+        //   o1 high & o0 low -> visible in Frame 1 only -> trust0 = 0, trust1 = 1!
+        float only0 = clamp((o0 - o1 - 0.18) / 0.35, 0.0, 1.0) * clamp((0.45 - o1) / 0.30, 0.0, 1.0);
+        float only1 = clamp((o1 - o0 - 0.18) / 0.35, 0.0, 1.0) * clamp((0.45 - o0) / 0.30, 0.0, 1.0);
+        float t0Base = clamp(1.0 - only1, 0.0, 1.0);
+        float t1Base = clamp(1.0 - only0, 0.0, 1.0);
+
+        trust0 = mix(t0Base, win0 ? 1.0 : 0.0, conflictW);
+        trust1 = mix(t1Base, win0 ? 0.0 : 1.0, conflictW);
 
         float avgPhoto = min(ph0, ph1);
         float bothOcc = min(o0, o1);
-        float badPhoto = clamp((avgPhoto - 0.050) / 0.090, 0.0, 1.0);
-        chaosRaw = clamp(badPhoto + 0.28 * bothOcc, 0.0, 1.0);
-        brokenCell = clamp((bothOcc - 0.32) / 0.42, 0.0, 1.0);
+        float badPhoto = clamp((avgPhoto - 0.055) / 0.095, 0.0, 1.0);
+        chaosRaw = clamp(badPhoto + 0.35 * bothOcc, 0.0, 1.0);
+        brokenCell = clamp((bothOcc - 0.38) / 0.42, 0.0, 1.0);
     } else if (has1) {
         ft0 = pc.t * v10;
         ft1 = -(1.0 - pc.t) * v10;
         trust0 = 0.0;
         trust1 = 1.0;
-        float badPhoto = clamp((ph1 - 0.050) / 0.090, 0.0, 1.0);
-        chaosRaw = clamp(badPhoto + 0.28 * (o1 * 0.55), 0.0, 1.0);
-        brokenCell = clamp((o1 - 0.48) / 0.38, 0.0, 1.0);
+        float badPhoto = clamp((ph1 - 0.055) / 0.095, 0.0, 1.0);
+        chaosRaw = clamp(badPhoto + 0.15 * o1, 0.0, 1.0);
+        brokenCell = clamp((o1 - 0.65) / 0.30, 0.0, 1.0);
     } else {
         ft0 = -pc.t * v01;
         ft1 = (1.0 - pc.t) * v01;
         trust0 = 1.0;
         trust1 = 0.0;
-        float badPhoto = clamp((ph0 - 0.050) / 0.090, 0.0, 1.0);
-        chaosRaw = clamp(badPhoto + 0.28 * (o0 * 0.55), 0.0, 1.0);
-        brokenCell = clamp((o0 - 0.48) / 0.38, 0.0, 1.0);
+        float badPhoto = clamp((ph0 - 0.055) / 0.095, 0.0, 1.0);
+        chaosRaw = clamp(badPhoto + 0.15 * o0, 0.0, 1.0);
+        brokenCell = clamp((o0 - 0.65) / 0.30, 0.0, 1.0);
     }
 
     imageStore(uTFlowRaw, ip, vec4(ft0, ft1));

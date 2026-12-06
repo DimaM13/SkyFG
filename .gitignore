@@ -22,5 +22,7 @@ mako-exp/upstream/
 mako-exp/mako-repo/
 mako-exp/stage/
 mako-exp/build-linux/
+tools/gpu_bench/results/
+tools/gpu_bench/vk_inc/
 .DS_Store
 Thumbs.db

@@ -23,10 +23,10 @@ ROOT = Path(r"D:\SkyFG")
 MAKO_REPO = ROOT / "mako-exp" / "mako-repo"
 PLUGIN_DIR = MAKO_REPO / "plugin"
 RENDERER_STAGE = ROOT / "mako-exp" / "stage" / "renderer-repack"
-RENDERER_TAR = ROOT / "mako-exp" / "stage" / "SkyFG-Renderer-v2.0.1-linux.tar.xz"
+RENDERER_TAR = ROOT / "mako-exp" / "stage" / "SkyFG-Renderer-v2.0.2-linux.tar.xz"
 RENDERER_META = ROOT / "mako-exp" / "stage" / "renderer-metadata.json"
 ZIP_STAGE = ROOT / "mako-exp" / "stage" / "decky-pkg"
-OUT_ZIP = ROOT / "release" / "SkyFG-Decky-v2.0.1.zip"
+OUT_ZIP = ROOT / "release" / "SkyFG-Decky-v2.0.2.zip"
 
 PKG_TOP_DIR = "SkyFG"
 
@@ -68,7 +68,7 @@ def main() -> None:
 
     # Custom SkyFG README crediting MAKO v5.5.0
     readme_text = (
-        "# SkyFG (v2.0.1)\n\n"
+        "# SkyFG (v2.0.2)\n\n"
         "Native Vulkan 1.2 **SkyFrame Fluid Cinema** frame generation for Steam Deck & SteamOS,\n"
         "built on top of **MAKO v5.5.0** (by Eugenio Segala & contributors, GPL-3.0-or-later).\n\n"
         "Installs completely isolated under `~/.local/share/skyfg-render/` and `~/.config/skyfg-render/`\n"

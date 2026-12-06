@@ -111,6 +111,39 @@ def main():
         f.write("\n".join(lines))
     print(f"Wrote {out_header} ({len(SHADERS)} shaders)")
 
+    # Also compile RGBA8 variant of sf_synth_rgba -> skyfg_synth_rgba8_spv.h
+    out_rgba8 = os.path.join(out_dir, "skyfg_synth_rgba8_spv.h")
+    with tempfile.TemporaryDirectory() as td:
+        src = os.path.join(shader_dir, "sf_synth_rgba.comp")
+        spv = os.path.join(td, "sf_synth_rgba8.spv")
+        if glslc:
+            cmd = [glslc, "--target-env=vulkan1.2", "-O", "-DOUT_RGBA8", src, "-o", spv]
+        else:
+            cmd = [glslang, "-V", "--target-env", "vulkan1.2", "-DOUT_RGBA8", src, "-o", spv]
+        subprocess.check_call(cmd)
+        if spirv_val:
+            subprocess.check_call([spirv_val, "--target-env", "vulkan1.2", spv])
+        with open(spv, "rb") as f:
+            data = f.read()
+        words = struct.unpack(f"<{len(data) // 4}I", data)
+        rlines = [
+            "#pragma once",
+            "#include <cstddef>",
+            "#include <cstdint>",
+            "namespace skyfg_spv {",
+            "inline constexpr uint32_t sf_synth_rgba8[] = {",
+        ]
+        for i in range(0, len(words), 8):
+            chunk = ", ".join(f"0x{w:08x}u" for w in words[i : i + 8])
+            rlines.append(f"    {chunk},")
+        rlines.append("};")
+        rlines.append("inline constexpr size_t sf_synth_rgba8_size = sizeof(sf_synth_rgba8);")
+        rlines.append("} // namespace skyfg_spv")
+        rlines.append("")
+        with open(out_rgba8, "w", encoding="utf-8", newline="\n") as f:
+            f.write("\n".join(rlines))
+        print(f"OK: sf_synth_rgba.comp (-DOUT_RGBA8) -> {len(data)} bytes ({len(words)} words)")
+
 
 if __name__ == "__main__":
     main()

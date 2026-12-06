@@ -18,7 +18,7 @@ layout(push_constant) uniform PC {
     int sizeY;
 } pc;
 
-const vec4 W_FEAT = vec4(0.32, 0.48, 0.10, 0.10);
+const vec4 W_FEAT = vec4(0.50, 0.22, 0.14, 0.14);
 
 float patch5(vec2 p, vec2 v, vec2 invSz) {
     vec2 q = p + v;
@@ -30,18 +30,16 @@ float patch5(vec2 p, vec2 v, vec2 invSz) {
     return c * (1.0 / 6.0);
 }
 
-float localStd(sampler2D tex, vec2 p, vec2 invSz) {
-    float s = 0.0;
-    float s2 = 0.0;
-    for (int dy = -1; dy <= 1; dy++) {
-        for (int dx = -1; dx <= 1; dx++) {
-            float v = texture(tex, (p + vec2(float(dx) * 1.5, float(dy) * 1.5) + 0.5) * invSz).r;
-            s += v;
-            s2 += v * v;
-        }
-    }
-    float m = s * (1.0 / 9.0);
-    return sqrt(max(s2 * (1.0 / 9.0) - m * m, 0.0));
+// Fast 5-tap local texture std (replaces 9-tap for lower bandwidth)
+float localStd5(sampler2D tex, vec2 p, vec2 invSz) {
+    float v0 = texture(tex, (p + 0.5) * invSz).r;
+    float v1 = texture(tex, (p + vec2(-1.5,  0.0) + 0.5) * invSz).r;
+    float v2 = texture(tex, (p + vec2( 1.5,  0.0) + 0.5) * invSz).r;
+    float v3 = texture(tex, (p + vec2( 0.0, -1.5) + 0.5) * invSz).r;
+    float v4 = texture(tex, (p + vec2( 0.0,  1.5) + 0.5) * invSz).r;
+    float m = (v0 + v1 + v2 + v3 + v4) * 0.2;
+    float s2 = (v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3 + v4 * v4) * 0.2;
+    return sqrt(max(s2 - m * m, 0.0));
 }
 
 void main() {
@@ -53,6 +51,7 @@ void main() {
     vec2 invSz = 1.0 / fSize;
     vec2 cam01 = cam.xy;
     vec2 cam10 = cam.zw;
+    float camMag = length(cam01);
 
     vec4 ff = texelFetch(uFlowF, ip, 0);
     vec4 fb = texelFetch(uFlowB, ip, 0);
@@ -68,10 +67,10 @@ void main() {
     vec2 f10AtD0 = texture(uFlowB, (d0 + 0.5) * invSz).xy;
     float fbDist0 = length(f01 + f10AtD0);
     float mag0 = length(f01);
-    float fbNorm0 = fbDist0 / (0.12 * mag0 + 1.1);
+    float fbNorm0 = fbDist0 / (0.10 * mag0 + 0.90);
     float occ0 = clamp(
-        0.72 * clamp((fbNorm0 - 0.50) / 1.10, 0.0, 1.0) +
-        0.28 * clamp((p01 - 0.045) / 0.13, 0.0, 1.0),
+        0.78 * clamp((fbNorm0 - 0.35) / 0.85, 0.0, 1.0) +
+        0.22 * clamp((p01 - 0.040) / 0.12, 0.0, 1.0),
         0.0, 1.0
     );
     if (oob0 || (camOob0 && p01 > 0.03)) occ0 = 1.0;
@@ -83,30 +82,48 @@ void main() {
     vec2 f01AtD1 = texture(uFlowF, (d1 + 0.5) * invSz).xy;
     float fbDist1 = length(f10 + f01AtD1);
     float mag1 = length(f10);
-    float fbNorm1 = fbDist1 / (0.12 * mag1 + 1.1);
+    float fbNorm1 = fbDist1 / (0.10 * mag1 + 0.90);
     float occ1 = clamp(
-        0.72 * clamp((fbNorm1 - 0.50) / 1.10, 0.0, 1.0) +
-        0.28 * clamp((p10 - 0.045) / 0.13, 0.0, 1.0),
+        0.78 * clamp((fbNorm1 - 0.35) / 0.85, 0.0, 1.0) +
+        0.22 * clamp((p10 - 0.040) / 0.12, 0.0, 1.0),
         0.0, 1.0
     );
     if (oob1 || (camOob1 && p10 > 0.03)) occ1 = 1.0;
 
+    // Two-tier gaming static HUD / Semi-transparent Minimap / ADS Weapon detection
     float pZero = patch5(p, vec2(0.0), invSz);
     float pCam = patch5(p, cam01, invSz);
-    float stillPatch = clamp((0.022 - pZero) / 0.016, 0.0, 1.0);
-    float beatsCam = clamp((pCam - pZero - 0.035) / 0.045, 0.0, 1.0);
-    float sd0 = localStd(uFeat0, p, invSz);
-    float sd1 = localStd(uFeat1, p, invSz);
+    // Catches both opaque static HUD (pZero < 0.028) AND semi-transparent HUD/minimap
+    // (where pZero ~ 0.03-0.065 because moving background bleeds slightly through alpha,
+    //  yet pCam is >2.0x worse because the static HUD dominates!)
+    float stillOpaque = clamp((0.028 - pZero) / 0.018, 0.0, 1.0);
+    float stillTranslucent = clamp((0.068 - pZero) / 0.030, 0.0, 1.0) *
+        clamp((pCam - pZero * 2.0 - 0.022) / 0.038, 0.0, 1.0);
+    float stillPatch = max(stillOpaque, stillTranslucent);
+    float beatsCam = clamp((pCam - pZero - 0.018) / 0.032, 0.0, 1.0);
+    float sd0 = localStd5(uFeat0, p, invSz);
+    float sd1 = localStd5(uFeat1, p, invSz);
     float sdMin = min(sd0, sd1);
-    float textured = clamp((sdMin - 0.035) / 0.055, 0.0, 1.0);
+    float textured = clamp((sdMin - 0.009) / 0.028, 0.0, 1.0);
     float bgMotion = max(
         max(length(texture(uFlowF, (p + vec2(-3.0, 0.0) + 0.5) * invSz).xy),
             length(texture(uFlowF, (p + vec2( 3.0, 0.0) + 0.5) * invSz).xy)),
         max(length(texture(uFlowF, (p + vec2(0.0, -3.0) + 0.5) * invSz).xy),
             length(texture(uFlowF, (p + vec2(0.0,  3.0) + 0.5) * invSz).xy))
     );
-    float movingSurround = clamp((max(bgMotion, length(cam01)) - 1.0) / 1.8, 0.0, 1.0);
-    float staticMask = stillPatch * beatsCam * textured * movingSurround;
+    float movingSurround = clamp((max(bgMotion, camMag) - 0.85) / 1.5, 0.0, 1.0);
+
+    // Tier 1: Textured static HUD, minimap, crosshair, ADS optic ring
+    float staticTextured = stillPatch * beatsCam * textured * movingSurround;
+
+    // Tier 2: Smooth/dark static foreground (solid HUD panel / weapon body / ADS housing)
+    // where bidirectional flow itself converged to near-zero while camera is clearly panning
+    float flowStill = clamp((0.65 - max(mag0, mag1)) / 0.45, 0.0, 1.0);
+    float camPan = clamp((camMag - 1.2) / 1.8, 0.0, 1.0);
+    float smoothStill = clamp((0.014 - pZero) / 0.010, 0.0, 1.0);
+    float staticSmooth = smoothStill * flowStill * camPan;
+
+    float staticMask = max(staticTextured, staticSmooth);
 
     float y0c = texelFetch(uFeat0, ip, 0).r;
     float y1c = texelFetch(uFeat1, ip, 0).r;

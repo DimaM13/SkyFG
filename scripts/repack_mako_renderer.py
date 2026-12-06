@@ -7,7 +7,7 @@ GPL-3.0-or-later license/attribution documents, replacing lib/mako-fg/mako-fg-ho
 with our native SkyFrame host binary, branding the performance overlay in
 lib/libmako-render.so & lib32/libmako-render.so to SkyFG / SkyFrame with our
 deep-sky blue & #38bdf8 electric-cyan palette, regenerating
-MAKO-Renderer-install-manifest.txt, and writing SkyFG-Renderer-v2.0.1-linux.tar.xz.
+MAKO-Renderer-install-manifest.txt, and writing SkyFG-Renderer-v2.0.2-linux.tar.xz.
 """
 
 from __future__ import annotations
@@ -25,10 +25,10 @@ ROOT = Path(r"D:\SkyFG")
 UPSTREAM_TAR = ROOT / "mako-exp" / "upstream" / "MAKO-Renderer-v5.5.0-linux.tar.xz"
 HOST_BIN = ROOT / "mako-exp" / "build-linux" / "skyframe-fg-host"
 STAGE_DIR = ROOT / "mako-exp" / "stage" / "renderer-repack"
-OUT_TAR = ROOT / "mako-exp" / "stage" / "SkyFG-Renderer-v2.0.1-linux.tar.xz"
+OUT_TAR = ROOT / "mako-exp" / "stage" / "SkyFG-Renderer-v2.0.2-linux.tar.xz"
 OUT_META = ROOT / "mako-exp" / "stage" / "renderer-metadata.json"
 
-VERSION_STRING = "5.5.0-skyframe-2.0.1"
+VERSION_STRING = "5.5.0-skyframe-2.0.2"
 
 # SkyFG in-game overlay palette (deep midnight-sky navy + electric sky-cyan #38bdf8)
 SKYFG_COLORS = {
@@ -284,27 +284,28 @@ def main() -> None:
 
     # 3. Replace lib/mako-fg/version.json with SkyFrame metadata
     version_json = {
-        "version": "2.0.1-skyframe",
-        "display": "SkyFrame Fluid Cinema v2.0",
-        "folder": "SkyFrame-v2.0",
+        "version": "2.0.2-skyframe",
+        "display": "SkyFrame Fluid Cinema v2.0.2",
+        "folder": "SkyFrame-v2.0.2",
         "format": 2,
-        "created_at_utc": "2026-12-06T10:55:00+00:00",
+        "created_at_utc": "2026-12-06T12:46:00+00:00",
         "notes": (
-            "SkyFrame Fluid Cinema native Vulkan 1.2 frame generation host "
-            "(optical flow + SoftSplat + MacroFlow + Catmull-Rom + Gaming HUD Protection) "
+            "SkyFrame Fluid Cinema v2.0.2 native Vulkan 1.2 frame generation host "
+            "(Visibility Z-Buffer Splat + Universal Anti-Ghosting HUD/Crosshair/Weapon Protection + "
+            "Edge-Aware Bilinear Warp + RDNA 2 barrier batching) "
             "running on MAKO Renderer v5.5.0 base (GPL-3.0-or-later)."
         ),
-        "model": "SkyFrame-v2.0/model",
+        "model": "SkyFrame-v2.0.2/model",
         "model_files": [
             "weights.bin",
             "ops.spv",
             "transport.spv",
             "mixture.spv",
         ],
-        "runtime": "SkyFrame-v2.0/runtime",
-        "license": "SkyFrame-v2.0/LICENSE",
-        "card": "SkyFrame-v2.0/MODEL_CARD.md",
-        "manifest": "SkyFrame-v2.0/MANIFEST.json",
+        "runtime": "SkyFrame-v2.0.2/runtime",
+        "license": "SkyFrame-v2.0.2/LICENSE",
+        "card": "SkyFrame-v2.0.2/MODEL_CARD.md",
+        "manifest": "SkyFrame-v2.0.2/MANIFEST.json",
     }
     (STAGE_DIR / "lib" / "mako-fg" / "version.json").write_bytes(
         (json.dumps(version_json, indent=2) + "\n").encode("utf-8")
@@ -312,14 +313,14 @@ def main() -> None:
 
     # 4. Replace MAKO neural model files with tiny SkyFrame marker files
     for fname in ("weights.bin", "ops.spv", "transport.spv", "mixture.spv"):
-        marker = f"SkyFrame Fluid Cinema v2.0 embedded SPIR-V marker ({fname})\n".encode("utf-8")
+        marker = f"SkyFrame Fluid Cinema v2.0.2 embedded SPIR-V marker ({fname})\n".encode("utf-8")
         (STAGE_DIR / "lib" / "mako-fg" / "model" / fname).write_bytes(marker)
 
     # 5. Update MODEL_CARD.md and MAKO-Renderer-version.txt
     model_card = (
-        "# SkyFrame Fluid Cinema v2.0.1 (on MAKO Renderer v5.5.0 Base)\n\n"
+        "# SkyFrame Fluid Cinema v2.0.2 (on MAKO Renderer v5.5.0 Base)\n\n"
         "This package replaces MAKO FG's neural host with the native Vulkan 1.2\n"
-        "**SkyFrame Fluid Cinema** frame generation engine (`skyframe-fg-host`),\n"
+        "**SkyFrame Fluid Cinema v2.0.2** frame generation engine (`skyframe-fg-host`),\n"
         "running on top of **MAKO Renderer v5.5.0** (by Eugenio Segala & contributors,\n"
         "licensed under GPL-3.0-or-later), installed completely isolated under\n"
         "`~/.local/share/skyfg-render/` and `~/.config/skyfg-render/`.\n"
@@ -338,7 +339,7 @@ def main() -> None:
     (STAGE_DIR / "MAKO-Renderer-install-manifest.txt").write_bytes(manifest_bytes)
     payload_sha256 = sha256_bytes(manifest_bytes)
 
-    # 7. Pack SkyFG-Renderer-v2.0.1-linux.tar.xz with exact Unix modes
+    # 7. Pack SkyFG-Renderer-v2.0.2-linux.tar.xz with exact Unix modes
     OUT_TAR.parent.mkdir(parents=True, exist_ok=True)
     if OUT_TAR.exists():
         OUT_TAR.unlink()
